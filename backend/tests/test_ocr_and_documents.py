@@ -220,3 +220,46 @@ def test_rejects_non_image_upload(
         files={"file": ("not_an_image.txt", b"hello world", "text/plain")},
     )
     assert resp.status_code == 400
+
+
+def test_real_chahia_demande_approvisionnement_qte_servit_parsing(
+    client: TestClient,
+    sample_users: dict[str, User],
+    db_session: Session,
+    isolated_storage: Path,
+) -> None:
+    _seed_catalogue(db_session)
+    worker_token = _login(client, "worker1", "WorkerPass123!")
+
+    # Simulate real PaddleOCR full-row spans matching Chahia's form:
+    # CODE | DESIGNATION | UN | QTE DEMANDE | QTE SERVIT | N° DE LOT
+    fake_tokens = [
+        OcrToken(text="DEMANDE D'APPROVISIONNEMENT 2026-001", confidence=0.98, bbox=[[10, 10], [500, 10], [500, 35], [10, 35]]),
+        OcrToken(text="DATE : 03/12/2026 SECTION : ABAT", confidence=0.96, bbox=[[10, 45], [400, 45], [400, 70], [10, 70]]),
+        OcrToken(text="CODE DESIGNATION UN QTE DEMANDE QTE SERVIT N° DE LOT", confidence=0.99, bbox=[[10, 80], [600, 80], [600, 100], [10, 100]]),
+        OcrToken(text="ART-102 Gants nitrile bleus BOITE 10 8", confidence=0.94, bbox=[[10, 120], [580, 120], [580, 145], [10, 145]]),
+        OcrToken(text="00451 Film etirable palette RL 4 4", confidence=0.95, bbox=[[10, 160], [580, 160], [580, 185], [10, 185]]),
+        OcrToken(text="CHEF D'EQUIPE MAGASINIER SIGNATURE", confidence=0.98, bbox=[[10, 300], [500, 300], [500, 325], [10, 325]]),
+    ]
+    client.app.dependency_overrides[get_ocr_engine_dep] = lambda: FakeOcrEngine(fake_tokens)  # type: ignore[attr-defined]
+    try:
+        up = client.post(
+            "/api/v1/documents",
+            headers={"Authorization": f"Bearer {worker_token}", "Idempotency-Key": str(uuid.uuid4())},
+            files={"file": ("chahia_bon.png", _make_bon_png_bytes(0), "image/png")},
+        )
+        assert up.status_code == 201, up.text
+        lines = up.json()["document"]["lines"]
+        assert len(lines) == 2
+        # Line 1: QTE DEMANDE=10, QTE SERVIT=8 -> extracts 8 and flags review because they differ
+        assert lines[0]["entered_article_code"] == "ART-102"
+        assert lines[0]["quantity"] == "8.000"
+        assert lines[0]["unit"] == "BOITE"
+        assert lines[0]["needs_review"] is True
+        # Line 2: QTE DEMANDE=4, QTE SERVIT=4 -> extracts 4 cleanly
+        assert lines[1]["entered_article_code"] == "00451"
+        assert lines[1]["quantity"] == "4.000"
+        assert lines[1]["unit"] == "RL"
+        assert lines[1]["needs_review"] is False
+    finally:
+        client.app.dependency_overrides.pop(get_ocr_engine_dep, None)  # type: ignore[attr-defined]

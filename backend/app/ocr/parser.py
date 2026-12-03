@@ -18,7 +18,7 @@ OCR_CONFIDENCE_THRESHOLD = 0.85
 DATE_PATTERN = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2}|\d{2})\b")
 ISO_DATE_PATTERN = re.compile(r"\b(20\d{2})[/\-](\d{1,2})[/\-](\d{1,2})\b")
 BON_NUM_PATTERN = re.compile(
-    r"(?:BON\s*(?:N[°o]?|#)?|N[°o]\s*BON|BS)\s*[:\-]?\s*([A-Z0-9\-\/]{3,24})",
+    r"(?:BON\s*(?:N[°o]?|#)?|N[°o]\s*BON|BS|DEMANDE\s+D['’]?APPROVISIONNEMENT)\s*[:\-/]?\s*([A-Z0-9\-\/]{3,24})",
     re.IGNORECASE,
 )
 CODE_PATTERN = re.compile(
@@ -31,7 +31,14 @@ IGNORE_KEYWORDS = {
     "BON",
     "SORTIE",
     "CHAHIA",
+    "DEMANDE",
+    "APPROVISIONNEMENT",
+    "D",
+    "L",
+    "N",
+    "DAPPROVISIONNEMENT",
     "DATE",
+    "HEURE",
     "SECTION",
     "DEPARTEMENT",
     "SIGNATURE",
@@ -39,8 +46,20 @@ IGNORE_KEYWORDS = {
     "CODE",
     "QUANTITE",
     "QTE",
+    "SERVIT",
     "UNITE",
+    "UN",
     "DESIGNATION",
+    "LOT",
+    "NO",
+    "DE",
+    "NOM",
+    "ET",
+    "PRENOM",
+    "CHEF",
+    "EQUIPE",
+    "DEQUIPE",
+    "MAGASINIER",
     "TOTAL",
 }
 
@@ -165,34 +184,84 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
     for row in rows:
         row_text = " ".join(t.text for t in row).strip()
         row_upper = row_text.upper()
-        # Skip pure header/label rows
+        # Skip pure header/label/footer rows from the Chahia form
         words_upper = set(re.findall(r"[A-Z]+", row_upper))
         if words_upper and words_upper.issubset(IGNORE_KEYWORDS):
             continue
-        if _parse_date(row_text) is not None and len(row) <= 2:
+        if ("DEMANDE" in words_upper and "APPROVISIONNEMENT" in words_upper) or (
+            "BON" in words_upper and "SORTIE" in words_upper
+        ):
+            continue
+        if words_upper & {"MAGASINIER", "SIGNATURE"} or (
+            "CHEF" in words_upper and "EQUIPE" in words_upper
+        ):
+            continue
+        if (
+            (_parse_date(row_text) is not None or "HEURE" in words_upper or "SECTION" in words_upper)
+            and not any(CODE_PATTERN.match(p.strip().upper()) for tok in row for p in tok.text.split())
+        ):
             continue
         if BON_NUM_PATTERN.search(row_text) and len(row) <= 2:
             continue
 
         code_token: OcrToken | None = None
-        qty_token: OcrToken | None = None
-        qty_val: Decimal | None = None
-        unit_val: str | None = None
+        qty_tokens: list[tuple[OcrToken, Decimal, str | None]] = []
+        unit_tokens: list[str] = []
         designation_parts: list[str] = []
 
+        # Expand row tokens into word-level sub-tokens while preserving line confidence,
+        # because PaddleOCR v3 frequently returns an entire table row as one text span.
+        sub_tokens: list[OcrToken] = []
         for tok in row:
+            parts = tok.text.strip().split()
+            if len(parts) <= 1:
+                sub_tokens.append(tok)
+            else:
+                for p in parts:
+                    sub_tokens.append(OcrToken(text=p, confidence=tok.confidence, bbox=tok.bbox))
+
+        idx = 0
+        while idx < len(sub_tokens):
+            tok = sub_tokens[idx]
             tok_upper = tok.text.strip().upper()
             if code_token is None and CODE_PATTERN.match(tok_upper):
                 code_token = tok
+                idx += 1
                 continue
             parsed_q, parsed_u = _parse_quantity_token(tok.text)
-            if parsed_q is not None and qty_token is None:
-                qty_token = tok
-                qty_val = parsed_q
-                unit_val = parsed_u
+            if parsed_q is not None:
+                unit_found = parsed_u
+                if unit_found is None and idx + 1 < len(sub_tokens):
+                    next_u = sub_tokens[idx + 1].text.strip().upper()
+                    if next_u in KNOWN_UNITS:
+                        unit_found = next_u
+                        idx += 1
+                qty_tokens.append((tok, parsed_q, unit_found))
+                idx += 1
                 continue
-            if tok_upper not in IGNORE_KEYWORDS:
+            if tok_upper in KNOWN_UNITS:
+                unit_tokens.append(tok_upper)
+                idx += 1
+                continue
+            cleaned_word = re.sub(r"[^A-Z]", "", tok_upper)
+            if cleaned_word not in IGNORE_KEYWORDS:
                 designation_parts.append(tok.text.strip())
+            idx += 1
+
+        # On Chahia's form (CODE | DESIGNATION | UN | QTE DEMANDE | QTE SERVIT | N° DE LOT),
+        # QTE SERVIT is the second quantity when both QTE DEMANDE and QTE SERVIT are present.
+        qty_token: OcrToken | None = None
+        qty_val: Decimal | None = None
+        unit_val: str | None = unit_tokens[0] if unit_tokens else None
+        multiple_quantities = False
+        if len(qty_tokens) == 1:
+            qty_token, qty_val, u = qty_tokens[0]
+            unit_val = unit_val or u
+        elif len(qty_tokens) >= 2:
+            # Prefer the second quantity (QTE SERVIT), and flag for worker review if they differ
+            qty_token, qty_val, u = qty_tokens[1]
+            unit_val = unit_val or qty_tokens[0][2] or u
+            multiple_quantities = qty_tokens[0][1] != qty_tokens[1][1]
 
         if code_token is None and qty_token is None:
             continue
@@ -220,6 +289,7 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
             or best.needs_review
             or qty_val is None
             or raw_code is None
+            or multiple_quantities
             or (line_conf is not None and line_conf < OCR_CONFIDENCE_THRESHOLD)
         )
 

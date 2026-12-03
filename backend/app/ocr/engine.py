@@ -1,6 +1,7 @@
 """Local OCR engine abstraction with PaddleOCR implementation."""
 
 import io
+import os
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -65,12 +66,20 @@ class PaddleOcrEngine:
     def _ensure_loaded(self) -> Any:
         if self._ocr is not None:
             return self._ocr
+        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+        os.environ.setdefault("FLAGS_use_mkldnn", "0")
         import paddleocr  # noqa: PLC0415
         from paddleocr import PaddleOCR  # noqa: PLC0415
 
         self._version = getattr(paddleocr, "__version__", "unknown")
         try:
-            self._ocr = PaddleOCR(lang=self.lang, use_textline_orientation=True)
+            self._ocr = PaddleOCR(
+                lang=self.lang,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=True,
+                enable_mkldnn=False,
+            )
         except TypeError:
             self._ocr = PaddleOCR(lang=self.lang, use_angle_cls=True, show_log=False)
         return self._ocr
