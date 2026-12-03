@@ -19,6 +19,7 @@ from app.schemas.catalogue import (
     CatalogueImportSummary,
     SectionCreate,
     SectionRead,
+    SectionUpdate,
 )
 from app.services.audit import record_audit_log
 from app.services.catalogue import (
@@ -28,6 +29,7 @@ from app.services.catalogue import (
     normalize_article_code,
     search_articles,
 )
+from app.services.storage import read_upload_limited
 
 router = APIRouter(prefix="/catalogue", tags=["catalogue"])
 
@@ -44,16 +46,17 @@ async def import_catalogue(
 ) -> CatalogueImportSummary:
     """Import or update the authorized article catalogue from Excel (.xlsx) or CSV."""
     filename = file.filename or "catalogue.xlsx"
-    content = await file.read()
+    try:
+        content = await read_upload_limited(file, MAX_CATALOGUE_BYTES)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
     if not content:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded catalogue file is empty",
-        )
-    if len(content) > MAX_CATALOGUE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Catalogue file exceeds 15 MB limit",
         )
 
     try:
@@ -211,11 +214,49 @@ def update_article(
 
 @router.get("/sections", response_model=list[SectionRead])
 def get_sections(
+    include_inactive: bool = Query(default=False),
     _caller: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SectionRead]:
-    """List active factory departments/sections."""
+    """List factory departments/sections."""
+    if include_inactive:
+        rows = db.scalars(select(Section).order_by(Section.code)).all()
+        return [SectionRead.model_validate(s) for s in rows]
     return [SectionRead.model_validate(s) for s in list_active_sections(db)]
+
+
+@router.patch("/sections/{section_id}", response_model=SectionRead)
+def update_section(
+    section_id: int,
+    payload: SectionUpdate,
+    request: Request,
+    caller: User = Depends(require_roles(RoleName.MANAGER, RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> SectionRead:
+    """Update a factory section's display name, Sage mapping code, or active flag."""
+    section = db.scalar(select(Section).where(Section.id == section_id))
+    if section is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Section not found")
+    if payload.name is not None:
+        section.name = payload.name.strip()
+    if payload.sage_section_code is not None:
+        section.sage_section_code = payload.sage_section_code.strip() or None
+    if payload.is_active is not None:
+        section.is_active = payload.is_active
+
+    record_audit_log(
+        db,
+        actor_user_id=caller.id,
+        actor_type=caller.role.name,
+        action="catalogue.section_updated",
+        entity_type="section",
+        entity_id=str(section.id),
+        details={"code": section.code, "is_active": section.is_active},
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    db.refresh(section)
+    return SectionRead.model_validate(section)
 
 
 @router.post("/sections", response_model=SectionRead, status_code=status.HTTP_201_CREATED)

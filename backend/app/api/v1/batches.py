@@ -2,15 +2,13 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import desc, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_client_ip, get_current_user, require_roles
 from app.db.session import get_db
 from app.domain.state_machine import RoleName
 from app.models.auth import User
-from app.models.batches import Batch
 from app.schemas.batches import (
     BatchAddDocumentRequest,
     BatchApproveRequest,
@@ -23,6 +21,8 @@ from app.services.batches import (
     approve_batch_for_sage,
     create_batch,
     get_batch_detail,
+    list_batches_with_counts,
+    remove_document_from_batch,
     submit_batch_for_review,
 )
 
@@ -37,29 +37,30 @@ def create_new_batch(
     db: Session = Depends(get_db),
 ) -> BatchRead:
     """Create a shared batch for multiple workers (target 30-50 Bons)."""
-    batch = create_batch(
+    return create_batch(
         db,
         title=payload.title,
         target_count=payload.target_count,
         actor=caller,
         ip_address=get_client_ip(request),
     )
-    return BatchRead.model_validate(batch)
 
 
 @router.get("", response_model=list[BatchRead])
 def list_batches(
+    response: Response,
     status_filter: str | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _caller: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[BatchRead]:
-    """List warehouse batches."""
-    stmt = select(Batch)
-    if status_filter:
-        stmt = stmt.where(Batch.status == status_filter)
-    stmt = stmt.order_by(desc(Batch.created_at)).limit(limit)
-    return [BatchRead.model_validate(b) for b in db.scalars(stmt).all()]
+    """List warehouse batches with live document counts and X-Total-Count header."""
+    batches, total = list_batches_with_counts(
+        db, status_filter=status_filter, limit=limit, offset=offset
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return batches
 
 
 @router.get("/{batch_id}", response_model=BatchDetailRead)
@@ -92,10 +93,37 @@ def add_bon_to_batch(
             actor=caller,
             ip_address=get_client_ip(request),
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except FileExistsError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete("/{batch_id}/documents/{document_id}", response_model=BatchDetailRead)
+def remove_bon_from_batch(
+    batch_id: UUID,
+    document_id: UUID,
+    request: Request,
+    caller: User = Depends(require_roles(RoleName.WORKER, RoleName.MANAGER, RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> BatchDetailRead:
+    """Remove a Bon from an open batch and revert its status to `verified`."""
+    try:
+        return remove_document_from_batch(
+            db,
+            batch_id=batch_id,
+            document_id=document_id,
+            actor=caller,
+            ip_address=get_client_ip(request),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -115,6 +143,8 @@ def submit_batch(
             actor=caller,
             ip_address=get_client_ip(request),
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:

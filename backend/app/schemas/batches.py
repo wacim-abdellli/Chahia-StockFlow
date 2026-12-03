@@ -1,11 +1,13 @@
 """Pydantic schemas for batch management and manager approvals."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.documents import DocumentSummaryRead
+if TYPE_CHECKING:
+    from app.schemas.documents import DocumentSummaryRead
 
 
 class BatchCreate(BaseModel):
@@ -16,7 +18,7 @@ class BatchCreate(BaseModel):
 
 
 class BatchRead(BaseModel):
-    """Basic batch metadata."""
+    """Basic batch metadata with live document/completion counts."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -25,6 +27,8 @@ class BatchRead(BaseModel):
     title: str
     status: str
     target_count: int
+    document_count: int = 0
+    registered_count: int = 0
     created_by: UUID
     approved_by: UUID | None
     approved_at: datetime | None
@@ -53,7 +57,7 @@ class BatchDetailRead(BaseModel):
     counts: BatchStatusCounts
     contributor_usernames: list[str]
     duplicate_warnings: list[str]
-    documents: list[DocumentSummaryRead]
+    documents: list["DocumentSummaryRead"]
 
 
 class BatchAddDocumentRequest(BaseModel):

@@ -14,6 +14,14 @@ class SectionCreate(BaseModel):
     sage_section_code: str | None = Field(default=None, max_length=64)
 
 
+class SectionUpdate(BaseModel):
+    """Update a factory section's display name, Sage mapping code, or active flag."""
+
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    sage_section_code: str | None = Field(default=None, max_length=64)
+    is_active: bool | None = None
+
+
 class SectionRead(BaseModel):
     """Factory section representation."""
 

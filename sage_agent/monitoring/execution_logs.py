@@ -4,19 +4,28 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-SENSITIVE_KEY_PATTERN = re.compile(r"(password|secret|token|cookie|auth|credential)", re.IGNORECASE)
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(password|mot_de_passe|secret|token|cookie|auth|credential|session|bearer|jwt|apikey)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return sanitize_log_data(val)
+    if isinstance(val, list):
+        return [_sanitize_value(item) for item in val]
+    return val
 
 
 def sanitize_log_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Redact sensitive keys before persisting execution logs."""
+    """Redact sensitive keys recursively (including inside nested dicts and lists)."""
     cleaned: dict[str, Any] = {}
     for key, val in data.items():
-        if SENSITIVE_KEY_PATTERN.search(key):
+        if SENSITIVE_KEY_PATTERN.search(str(key)):
             cleaned[key] = "[REDACTED]"
-        elif isinstance(val, dict):
-            cleaned[key] = sanitize_log_data(val)
         else:
-            cleaned[key] = val
+            cleaned[key] = _sanitize_value(val)
     return cleaned
 
 

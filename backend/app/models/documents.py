@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -32,6 +33,11 @@ class Document(Base):
     """Represents one paper Bon de sortie and maps 1:1 to an independent Sage document."""
 
     __tablename__ = "documents"
+    __table_args__ = (
+        Index("ix_documents_created_at", "created_at"),
+        Index("ix_documents_status_created_at", "status", "created_at"),
+        Index("ix_documents_submitted_status_created_at", "submitted_by", "status", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     document_number: Mapped[str] = mapped_column(
@@ -101,7 +107,9 @@ class DocumentLine(Base):
     )
     entered_article_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    quantity_requested: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
     unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lot_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
     match_type: Mapped[str] = mapped_column(String(32), nullable=False, default="unmatched")
     ocr_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     match_score: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -121,6 +129,9 @@ class Attachment(Base):
     """Immutable original scan, preprocessed image, line crop, or Sage diagnostic capture."""
 
     __tablename__ = "attachments"
+    __table_args__ = (
+        Index("ix_attachments_doc_kind_created_at", "document_id", "kind", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     document_id: Mapped[uuid.UUID] = mapped_column(

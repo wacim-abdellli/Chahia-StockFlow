@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -19,6 +19,9 @@ class Batch(Base):
     """Group of 30-50 Bons contributed by multiple workers for manager review."""
 
     __tablename__ = "batches"
+    __table_args__ = (
+        Index("ix_batches_created_at", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     batch_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
@@ -50,6 +53,9 @@ class BatchDocument(Base):
     """Maps one verified Bon to at most one batch (1 Bon -> 1 Sage doc invariant)."""
 
     __tablename__ = "batch_documents"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "sequence_no", name="uq_batch_documents_batch_seq"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     batch_id: Mapped[uuid.UUID] = mapped_column(

@@ -9,7 +9,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.security import decode_access_token
+from app.core.config import get_settings
+from app.core.security import decode_access_token, is_token_revoked
 from app.db.session import get_db
 from app.domain.state_machine import RoleName
 from app.models.auth import User
@@ -18,11 +19,16 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_client_ip(request: Request) -> str | None:
-    """Extract client IP address for audit trail purposes."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else None
+    """Extract client IP address safely (trusts X-Forwarded-For only from configured proxies)."""
+    direct_ip = request.client.host if request.client else None
+    settings = get_settings()
+    if direct_ip and direct_ip in settings.trusted_proxy_host_set():
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            cand = forwarded.split(",")[0].strip()
+            if cand:
+                return cand[:64]
+    return direct_ip[:64] if direct_ip else None
 
 
 def get_current_user(
@@ -37,6 +43,8 @@ def get_current_user(
         )
     try:
         payload = decode_access_token(credentials.credentials)
+        if is_token_revoked(payload.get("jti")):
+            raise ValueError("Token has been revoked")
         user_id = UUID(str(payload["sub"]))
     except (jwt.PyJWTError, ValueError, KeyError) as exc:
         raise HTTPException(

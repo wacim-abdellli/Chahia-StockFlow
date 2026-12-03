@@ -21,6 +21,17 @@ class SortiesDiversesPage:
         self.registry = registry
         self.observer = observer
 
+    def _fill_optional(self, element_key: str, value: str | None) -> None:
+        if not value:
+            return
+        try:
+            loc = self.registry.resolve(self.page, self.PAGE_NAME, element_key)
+            loc.last.fill(value)
+            loc.last.press("Tab")
+        except Exception:
+            # Optional fields only apply when defined in the verified Sage UI map
+            pass
+
     def start_new_document(self) -> None:
         btn = self.registry.resolve(self.page, self.PAGE_NAME, "new_document_button")
         btn.first.wait_for(state="visible", timeout=10_000)
@@ -28,10 +39,13 @@ class SortiesDiversesPage:
         self.observer.wait_until_idle(self.page, self.PAGE_NAME)
 
     def fill_header(self, payload: SageDocumentPayload) -> None:
-        """Fill verified Bon header fields (reference, section, date) without inventing values."""
+        """Fill verified Bon header fields (reference, paper Bon, section, date)."""
         ref_input = self.registry.resolve(self.page, self.PAGE_NAME, "reference_input")
         ref_input.first.wait_for(state="visible", timeout=10_000)
         ref_input.first.fill(payload.document_number)
+
+        if payload.paper_bon_number:
+            self._fill_optional("paper_bon_input", payload.paper_bon_number)
 
         if payload.sage_section_code or payload.section_code:
             sec_val = payload.sage_section_code or payload.section_code or ""
@@ -56,9 +70,13 @@ class SortiesDiversesPage:
         self.observer.wait_until_idle(self.page, self.PAGE_NAME)
 
         qty_input = self.registry.resolve(self.page, self.PAGE_NAME, "line_quantity_input")
-        qty_input.last.fill(str(line.quantity))
+        qty_str = str(line.quantity).replace(".", ",")
+        qty_input.last.fill(qty_str)
         qty_input.last.press("Tab")
         self.observer.wait_until_idle(self.page, self.PAGE_NAME)
+
+        self._fill_optional("line_unit_input", line.unit)
+        self._fill_optional("line_lot_input", line.lot_number)
 
     def save_draft_preparation(self) -> str:
         """Click only the verified non-final draft/prepare action and read back Sage doc ref."""
@@ -69,7 +87,16 @@ class SortiesDiversesPage:
 
         ref_display = self.registry.resolve(self.page, self.PAGE_NAME, "doc_ref_display")
         ref_display.first.wait_for(state="visible", timeout=10_000)
-        sage_ref = (ref_display.first.inner_text() or ref_display.first.input_value()).strip()
+        sage_ref = ""
+        try:
+            sage_ref = (ref_display.first.inner_text() or "").strip()
+        except Exception:
+            pass
+        if not sage_ref:
+            try:
+                sage_ref = (ref_display.first.input_value() or "").strip()
+            except Exception:
+                pass
         if not sage_ref:
             raise RuntimeError("Saved draft but Sage document reference is empty")
         return sage_ref

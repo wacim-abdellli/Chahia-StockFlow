@@ -1,5 +1,6 @@
 """Playwright browser context manager with isolated storage state support."""
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -54,12 +55,16 @@ class BrowserManager:
         return self._page
 
     def save_storage_state(self, destination: str | Path | None = None) -> Path:
-        """Persist authorized browser session state to a local gitignored path."""
+        """Persist authorized browser session state to a local owner-only file."""
         if self._context is None:
             raise RuntimeError("Browser context is not started")
         target = Path(destination or self.storage_state_path or "storage_state.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         self._context.storage_state(path=str(target))
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
         return target
 
     def close(self) -> None:

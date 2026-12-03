@@ -1,12 +1,16 @@
-"""Local OCR engine abstraction with PaddleOCR implementation."""
+"""Local OCR engine abstraction with thread-safe PaddleOCR implementation."""
 
 import io
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
 from PIL import Image
+
+_OCR_INIT_LOCK = threading.Lock()
+_OCR_EXEC_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -56,7 +60,7 @@ class OcrEngine(Protocol):
 
 
 class PaddleOcrEngine:
-    """Local PaddleOCR engine wrapper (French/Latin recognition)."""
+    """Thread-safe local PaddleOCR engine wrapper (French/Latin recognition)."""
 
     def __init__(self, lang: str = "fr") -> None:
         self.lang = lang
@@ -66,23 +70,26 @@ class PaddleOcrEngine:
     def _ensure_loaded(self) -> Any:
         if self._ocr is not None:
             return self._ocr
-        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-        os.environ.setdefault("FLAGS_use_mkldnn", "0")
-        import paddleocr  # noqa: PLC0415
-        from paddleocr import PaddleOCR  # noqa: PLC0415
+        with _OCR_INIT_LOCK:
+            if self._ocr is not None:
+                return self._ocr
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+            os.environ.setdefault("FLAGS_use_mkldnn", "0")
+            import paddleocr  # noqa: PLC0415
+            from paddleocr import PaddleOCR  # noqa: PLC0415
 
-        self._version = getattr(paddleocr, "__version__", "unknown")
-        try:
-            self._ocr = PaddleOCR(
-                lang=self.lang,
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=True,
-                enable_mkldnn=False,
-            )
-        except TypeError:
-            self._ocr = PaddleOCR(lang=self.lang, use_angle_cls=True, show_log=False)
-        return self._ocr
+            self._version = getattr(paddleocr, "__version__", "unknown")
+            try:
+                self._ocr = PaddleOCR(
+                    lang=self.lang,
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=False,
+                    use_textline_orientation=True,
+                    enable_mkldnn=False,
+                )
+            except TypeError:
+                self._ocr = PaddleOCR(lang=self.lang, use_angle_cls=True, show_log=False)
+            return self._ocr
 
     def extract(self, image_bytes: bytes) -> OcrOutput:
         ocr = self._ensure_loaded()
@@ -92,29 +99,36 @@ class PaddleOcrEngine:
         tokens: list[OcrToken] = []
         raw_items: list[dict[str, Any]] = []
 
-        if hasattr(ocr, "predict"):
-            results = ocr.predict(rgb)
-            for page_res in results or []:
-                texts = page_res.get("rec_texts", []) if isinstance(page_res, dict) else []
-                scores = page_res.get("rec_scores", []) if isinstance(page_res, dict) else []
-                polys = page_res.get("dt_polys", []) if isinstance(page_res, dict) else []
-                for idx, text in enumerate(texts):
-                    conf = float(scores[idx]) if idx < len(scores) else 0.0
-                    poly = polys[idx].tolist() if idx < len(polys) and hasattr(polys[idx], "tolist") else []
-                    cleaned = str(text).strip()
-                    if cleaned:
-                        tokens.append(OcrToken(text=cleaned, confidence=conf, bbox=poly))
-                        raw_items.append({"text": cleaned, "confidence": conf, "bbox": poly})
-        else:
-            results = ocr.ocr(rgb, cls=True)
-            for line_group in results or []:
-                for item in line_group or []:
-                    poly, (text, conf) = item
-                    cleaned = str(text).strip()
-                    if cleaned:
-                        bbox = [[float(p[0]), float(p[1])] for p in poly]
-                        tokens.append(OcrToken(text=cleaned, confidence=float(conf), bbox=bbox))
-                        raw_items.append({"text": cleaned, "confidence": float(conf), "bbox": bbox})
+        with _OCR_EXEC_LOCK:
+            if hasattr(ocr, "predict"):
+                results = ocr.predict(rgb)
+                for page_res in results or []:
+                    texts = page_res.get("rec_texts", []) if isinstance(page_res, dict) else []
+                    scores = page_res.get("rec_scores", []) if isinstance(page_res, dict) else []
+                    polys = page_res.get("dt_polys", []) if isinstance(page_res, dict) else []
+                    for idx, text in enumerate(texts):
+                        conf = float(scores[idx]) if idx < len(scores) else 0.0
+                        poly = (
+                            polys[idx].tolist()
+                            if idx < len(polys) and hasattr(polys[idx], "tolist")
+                            else []
+                        )
+                        cleaned = str(text).strip()
+                        if cleaned:
+                            tokens.append(OcrToken(text=cleaned, confidence=conf, bbox=poly))
+                            raw_items.append({"text": cleaned, "confidence": conf, "bbox": poly})
+            else:
+                results = ocr.ocr(rgb, cls=True)
+                for line_group in results or []:
+                    for item in line_group or []:
+                        poly, (text, conf) = item
+                        cleaned = str(text).strip()
+                        if cleaned:
+                            bbox = [[float(p[0]), float(p[1])] for p in poly]
+                            tokens.append(OcrToken(text=cleaned, confidence=float(conf), bbox=bbox))
+                            raw_items.append(
+                                {"text": cleaned, "confidence": float(conf), "bbox": bbox}
+                            )
 
         return OcrOutput(
             engine_name="paddleocr",
@@ -128,8 +142,10 @@ _default_engine: OcrEngine | None = None
 
 
 def get_ocr_engine() -> OcrEngine:
-    """Return shared lazy-loaded PaddleOCR engine instance."""
+    """Return shared lazy-loaded, thread-safe PaddleOCR engine instance."""
     global _default_engine
     if _default_engine is None:
-        _default_engine = PaddleOcrEngine(lang="fr")
+        with _OCR_INIT_LOCK:
+            if _default_engine is None:
+                _default_engine = PaddleOcrEngine(lang="fr")
     return _default_engine

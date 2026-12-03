@@ -1,30 +1,49 @@
 """Deterministic Bon de sortie line/header parser and catalogue matcher."""
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from statistics import median
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.catalogue import Section
+from app.models.catalogue import Article, Section
 from app.ocr.engine import OcrOutput, OcrToken
 from app.services.catalogue import list_active_sections, match_article_candidates
 
 OCR_CONFIDENCE_THRESHOLD = 0.85
 
-DATE_PATTERN = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2}|\d{2})\b")
-ISO_DATE_PATTERN = re.compile(r"\b(20\d{2})[/\-](\d{1,2})[/\-](\d{1,2})\b")
+DATE_PATTERN = re.compile(r"\b(\d{1,2})\s*[/\-.\s]\s*(\d{1,2})\s*[/\-.\s]\s*(20\d{2}|\d{2})\b")
+ISO_DATE_PATTERN = re.compile(r"\b(20\d{2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{1,2})\b")
 BON_NUM_PATTERN = re.compile(
     r"(?:BON\s*(?:N[°o]?|#)?|N[°o]\s*BON|BS|DEMANDE\s+D['’]?APPROVISIONNEMENT)\s*[:\-/]?\s*([A-Z0-9\-\/]{3,24})",
     re.IGNORECASE,
 )
-CODE_PATTERN = re.compile(
-    r"^(?:[A-Z]{1,6}[-_/]?\d{2,6}[A-Z0-9\-]*|\d{3,10}[A-Z0-9\-]*)$"
-)
-KNOWN_UNITS = {"KG", "G", "L", "ML", "CL", "UN", "U", "PC", "PCS", "RL", "BOITE", "CARTON", "SAC", "PAQUET", "M", "CM"}
+ALPHA_NUM_CODE_PATTERN = re.compile(r"^[A-Z]{1,6}[-_/]?\d{2,6}[A-Z0-9\-]*$")
+NUMERIC_CODE_PATTERN = re.compile(r"^\d{3,10}[A-Z0-9\-]*$")
+LOT_PATTERN = re.compile(r"^(?:LOT[-_/]?\w{2,20}|L\d{3,10})$", re.IGNORECASE)
+KNOWN_UNITS = {
+    "KG",
+    "G",
+    "L",
+    "ML",
+    "CL",
+    "UN",
+    "U",
+    "PC",
+    "PCS",
+    "RL",
+    "BOITE",
+    "CARTON",
+    "SAC",
+    "PAQUET",
+    "M",
+    "CM",
+}
 QTY_PATTERN = re.compile(r"^(\d+(?:[.,]\d{1,3})?)(?:\s*([A-Z]{1,10}))?$")
 
 IGNORE_KEYWORDS = {
@@ -32,11 +51,12 @@ IGNORE_KEYWORDS = {
     "SORTIE",
     "CHAHIA",
     "DEMANDE",
+    "DEMANDEE",
     "APPROVISIONNEMENT",
+    "DAPPROVISIONNEMENT",
     "D",
     "L",
     "N",
-    "DAPPROVISIONNEMENT",
     "DATE",
     "HEURE",
     "SECTION",
@@ -46,6 +66,8 @@ IGNORE_KEYWORDS = {
     "CODE",
     "QUANTITE",
     "QTE",
+    "SERVI",
+    "SERVIE",
     "SERVIT",
     "UNITE",
     "UN",
@@ -64,6 +86,12 @@ IGNORE_KEYWORDS = {
 }
 
 
+def _strip_accents(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    )
+
+
 @dataclass(frozen=True)
 class ParsedBonLine:
     """Extracted line candidate prior to persistence; never invents missing values."""
@@ -75,7 +103,9 @@ class ParsedBonLine:
     article_id: UUID | None
     entered_article_code: str | None
     quantity: Decimal | None
+    quantity_requested: Decimal | None
     unit: str | None
+    lot_number: str | None
     match_type: str
     ocr_confidence: float | None
     match_score: float | None
@@ -98,15 +128,20 @@ def _cluster_rows(tokens: list[OcrToken]) -> list[list[OcrToken]]:
     """Group OCR tokens into visual horizontal rows ordered top-to-bottom, left-to-right."""
     if not tokens:
         return []
-    heights = [t.height for t in tokens if t.height > 0]
-    row_tol = max(12.0, (median(heights) if heights else 20.0) * 0.65)
+    with_bbox = [t for t in tokens if t.bbox]
+    heights = [t.height for t in with_bbox if t.height > 0]
+    row_tol = max(14.0, (median(heights) if heights else 20.0) * 0.75)
+
+    # Preserve original order for bbox-less tokens as independent rows
+    if len(with_bbox) < len(tokens) and not with_bbox:
+        return [[t] for t in tokens]
 
     sorted_tokens = sorted(tokens, key=lambda t: (t.center_y, t.min_x))
     rows: list[list[OcrToken]] = []
     row_ys: list[float] = []
 
     for token in sorted_tokens:
-        if not rows:
+        if not rows or not token.bbox:
             rows.append([token])
             row_ys.append(token.center_y)
             continue
@@ -122,7 +157,7 @@ def _cluster_rows(tokens: list[OcrToken]) -> list[list[OcrToken]]:
     return rows
 
 
-def _parse_date(text: str) -> date | None:
+def _parse_date_from_text(text: str) -> date | None:
     iso_m = ISO_DATE_PATTERN.search(text)
     if iso_m:
         try:
@@ -140,8 +175,18 @@ def _parse_date(text: str) -> date | None:
     return None
 
 
+def _parse_date(rows: list[list[OcrToken]], full_text: str) -> date | None:
+    for row in rows:
+        row_text = " ".join(t.text for t in row)
+        if "DATE" in _strip_accents(row_text).upper():
+            found = _parse_date_from_text(row_text)
+            if found is not None:
+                return found
+    return _parse_date_from_text(full_text)
+
+
 def _parse_quantity_token(text: str) -> tuple[Decimal | None, str | None]:
-    cleaned = text.strip().upper().replace(",", ".")
+    cleaned = _strip_accents(text).strip().upper().replace(",", ".")
     match = QTY_PATTERN.match(cleaned)
     if not match:
         return None, None
@@ -157,10 +202,34 @@ def _parse_quantity_token(text: str) -> tuple[Decimal | None, str | None]:
     return qty, unit
 
 
-def _match_section(all_text_upper: str, sections: list[Section]) -> int | None:
+def _match_section(all_text_ascii_upper: str, sections: list[Section]) -> int | None:
     for sec in sections:
-        if sec.code.upper() in all_text_upper or sec.name.upper() in all_text_upper:
+        code = _strip_accents(sec.code).upper()
+        name = _strip_accents(sec.name).upper()
+        if len(code) <= 4:
+            if re.search(rf"\b{re.escape(code)}\b", all_text_ascii_upper):
+                return sec.id
+        elif code in all_text_ascii_upper:
             return sec.id
+        if name and name in all_text_ascii_upper:
+            return sec.id
+    return None
+
+
+def _is_article_code_candidate(tok_upper: str, *, idx: int, seen_designation_or_unit: bool) -> bool:
+    if ALPHA_NUM_CODE_PATTERN.match(tok_upper):
+        return True
+    if not seen_designation_or_unit and idx <= 1 and NUMERIC_CODE_PATTERN.match(tok_upper):
+        return True
+    return False
+
+
+def _detect_signature(full_ascii_upper: str) -> bool | None:
+    match = re.search(r"SIGNATURE\s*[:\-]\s*([A-Z0-9]{2,})", full_ascii_upper)
+    if match:
+        val = match.group(1)
+        if val not in {"CHEF", "MAGASINIER", "HEURE", "NOM"}:
+            return True
     return None
 
 
@@ -168,24 +237,29 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
     """Deterministically parse OCR tokens into header fields and matched article lines."""
     rows = _cluster_rows(ocr_output.tokens)
     full_text = "\n".join(" ".join(t.text for t in row) for row in rows)
-    full_upper = full_text.upper()
+    full_ascii_upper = _strip_accents(full_text).upper()
 
-    bon_date = _parse_date(full_text)
-    bon_num_match = BON_NUM_PATTERN.search(full_text)
-    paper_bon_number = bon_num_match.group(1).strip() if bon_num_match else None
+    bon_date = _parse_date(rows, full_text)
+    paper_bon_number: str | None = None
+    for match in BON_NUM_PATTERN.finditer(full_ascii_upper):
+        cand = match.group(1).strip()
+        if any(ch.isdigit() for ch in cand) and cand not in IGNORE_KEYWORDS:
+            paper_bon_number = cand
+            break
+
     sections = list_active_sections(db)
-    section_id = _match_section(full_upper, sections)
+    section_id = _match_section(full_ascii_upper, sections)
+    has_signature = _detect_signature(full_ascii_upper)
 
-    has_signature: bool | None = None
-    if "SIGNATURE" in full_upper:
-        has_signature = True
+    # Preload active articles ONCE instead of querying per line
+    active_articles = list(db.scalars(select(Article).where(Article.is_active.is_(True))).all())
 
     parsed_lines: list[ParsedBonLine] = []
     for row in rows:
         row_text = " ".join(t.text for t in row).strip()
-        row_upper = row_text.upper()
-        # Skip pure header/label/footer rows from the Chahia form
-        words_upper = set(re.findall(r"[A-Z]+", row_upper))
+        row_ascii_upper = _strip_accents(row_text).upper()
+        words_upper = set(re.findall(r"[A-Z]+", row_ascii_upper))
+
         if words_upper and words_upper.issubset(IGNORE_KEYWORDS):
             continue
         if ("DEMANDE" in words_upper and "APPROVISIONNEMENT" in words_upper) or (
@@ -197,20 +271,24 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
         ):
             continue
         if (
-            (_parse_date(row_text) is not None or "HEURE" in words_upper or "SECTION" in words_upper)
-            and not any(CODE_PATTERN.match(p.strip().upper()) for tok in row for p in tok.text.split())
+            _parse_date_from_text(row_text) is not None
+            or "HEURE" in words_upper
+            or "SECTION" in words_upper
+        ) and not any(
+            ALPHA_NUM_CODE_PATTERN.match(_strip_accents(p).strip().upper())
+            for tok in row
+            for p in tok.text.split()
         ):
             continue
-        if BON_NUM_PATTERN.search(row_text) and len(row) <= 2:
+        if BON_NUM_PATTERN.search(row_ascii_upper) and len(row) <= 2:
             continue
 
         code_token: OcrToken | None = None
+        lot_token: str | None = None
         qty_tokens: list[tuple[OcrToken, Decimal, str | None]] = []
         unit_tokens: list[str] = []
         designation_parts: list[str] = []
 
-        # Expand row tokens into word-level sub-tokens while preserving line confidence,
-        # because PaddleOCR v3 frequently returns an entire table row as one text span.
         sub_tokens: list[OcrToken] = []
         for tok in row:
             parts = tok.text.strip().split()
@@ -221,47 +299,73 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
                     sub_tokens.append(OcrToken(text=p, confidence=tok.confidence, bbox=tok.bbox))
 
         idx = 0
+        seen_designation_or_unit = False
         while idx < len(sub_tokens):
             tok = sub_tokens[idx]
-            tok_upper = tok.text.strip().upper()
-            if code_token is None and CODE_PATTERN.match(tok_upper):
+            tok_ascii_upper = _strip_accents(tok.text).strip().upper()
+
+            if LOT_PATTERN.match(tok_ascii_upper) and (code_token is not None or qty_tokens):
+                lot_token = tok_ascii_upper
+                idx += 1
+                continue
+
+            if code_token is None and _is_article_code_candidate(
+                tok_ascii_upper,
+                idx=idx,
+                seen_designation_or_unit=seen_designation_or_unit,
+            ):
                 code_token = tok
                 idx += 1
                 continue
+
             parsed_q, parsed_u = _parse_quantity_token(tok.text)
             if parsed_q is not None:
                 unit_found = parsed_u
                 if unit_found is None and idx + 1 < len(sub_tokens):
-                    next_u = sub_tokens[idx + 1].text.strip().upper()
-                    if next_u in KNOWN_UNITS:
+                    next_u = _strip_accents(sub_tokens[idx + 1].text).strip().upper()
+                    if next_u in KNOWN_UNITS and next_u not in {"L", "UN"}:
+                        unit_found = next_u
+                        idx += 1
+                    elif next_u in KNOWN_UNITS and not qty_tokens:
                         unit_found = next_u
                         idx += 1
                 qty_tokens.append((tok, parsed_q, unit_found))
+                seen_designation_or_unit = True
                 idx += 1
                 continue
-            if tok_upper in KNOWN_UNITS:
-                unit_tokens.append(tok_upper)
+
+            if tok_ascii_upper in KNOWN_UNITS and (
+                tok_ascii_upper not in {"L", "N", "UN"} or code_token is not None or designation_parts
+            ):
+                unit_tokens.append(tok_ascii_upper)
+                seen_designation_or_unit = True
                 idx += 1
                 continue
-            cleaned_word = re.sub(r"[^A-Z]", "", tok_upper)
+
+            cleaned_word = re.sub(r"[^A-Z]", "", tok_ascii_upper)
             if cleaned_word not in IGNORE_KEYWORDS:
                 designation_parts.append(tok.text.strip())
+                seen_designation_or_unit = True
             idx += 1
 
         # On Chahia's form (CODE | DESIGNATION | UN | QTE DEMANDE | QTE SERVIT | N° DE LOT),
-        # QTE SERVIT is the second quantity when both QTE DEMANDE and QTE SERVIT are present.
+        # prefer the 2nd quantity (QTE SERVIT) and store the 1st as `quantity_requested`.
         qty_token: OcrToken | None = None
         qty_val: Decimal | None = None
+        qty_req_val: Decimal | None = None
         unit_val: str | None = unit_tokens[0] if unit_tokens else None
         multiple_quantities = False
+
         if len(qty_tokens) == 1:
             qty_token, qty_val, u = qty_tokens[0]
             unit_val = unit_val or u
         elif len(qty_tokens) >= 2:
-            # Prefer the second quantity (QTE SERVIT), and flag for worker review if they differ
+            qty_req_val = qty_tokens[0][1]
             qty_token, qty_val, u = qty_tokens[1]
             unit_val = unit_val or qty_tokens[0][2] or u
-            multiple_quantities = qty_tokens[0][1] != qty_tokens[1][1]
+            multiple_quantities = qty_req_val != qty_val
+            if len(qty_tokens) >= 3 and lot_token is None:
+                lot_token = qty_tokens[2][0].text.strip().upper()
 
         if code_token is None and qty_token is None:
             continue
@@ -275,6 +379,7 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
             code_query=raw_code,
             designation_query=raw_des,
             limit=3,
+            preloaded_articles=active_articles,
         )
         best = match_res.candidates[0] if match_res.candidates else None
         confs = [t.confidence for t in (code_token, qty_token) if t is not None]
@@ -302,7 +407,9 @@ def parse_ocr_output(db: Session, ocr_output: OcrOutput) -> ParsedBonResult:
                 article_id=matched_article_id,
                 entered_article_code=entered_code,
                 quantity=qty_val,
+                quantity_requested=qty_req_val,
                 unit=resolved_unit,
+                lot_number=lot_token,
                 match_type=match_res.best_match_type,
                 ocr_confidence=line_conf,
                 match_score=best.score if best else None,

@@ -6,26 +6,96 @@ import 'package:uuid/uuid.dart';
 
 import '../models/stockflow_models.dart';
 
-/// Persists captured Bon images locally so weak warehouse Wi-Fi never loses documents.
+/// Persists offline Bon queue (scoped per user), active batch selection, and server URL.
 class OfflineQueueService {
   OfflineQueueService({SharedPreferences? prefs}) : _prefs = prefs;
 
-  static const _storageKey = 'chahia_offline_bon_queue_v1';
+  static const _queuePrefix = 'chahia_offline_bon_queue_v2';
+  static const _serverUrlKey = 'chahia_api_base_url_v1';
+  static const _activeBatchKey = 'chahia_active_batch_id_v1';
+  static const _tokenKey = 'chahia_auth_token_v1';
+  static const int maxPendingItems = 25;
+
   final Uuid _uuid = const Uuid();
   SharedPreferences? _prefs;
+  String _scope = 'default';
+
+  void setUserScope(String? username) {
+    _scope = (username != null && username.isNotEmpty) ? username : 'default';
+  }
+
+  String get _storageKey => '$_queuePrefix:$_scope';
 
   Future<SharedPreferences> _getPrefs() async {
     return _prefs ??= await SharedPreferences.getInstance();
+  }
+
+  Future<String?> loadSavedServerUrl() async {
+    final prefs = await _getPrefs();
+    return prefs.getString(_serverUrlKey);
+  }
+
+  Future<void> saveServerUrl(String url) async {
+    final prefs = await _getPrefs();
+    await prefs.setString(_serverUrlKey, url.trim());
+  }
+
+  Future<String?> loadSavedToken() async {
+    final prefs = await _getPrefs();
+    return prefs.getString(_tokenKey);
+  }
+
+  Future<void> saveToken(String? token) async {
+    final prefs = await _getPrefs();
+    if (token == null || token.isEmpty) {
+      await prefs.remove(_tokenKey);
+    } else {
+      await prefs.setString(_tokenKey, token);
+    }
+  }
+
+  Future<String?> loadActiveBatchId() async {
+    final prefs = await _getPrefs();
+    return prefs.getString('$_activeBatchKey:$_scope');
+  }
+
+  Future<void> saveActiveBatchId(String? batchId) async {
+    final prefs = await _getPrefs();
+    if (batchId == null || batchId.isEmpty) {
+      await prefs.remove('$_activeBatchKey:$_scope');
+    } else {
+      await prefs.setString('$_activeBatchKey:$_scope', batchId);
+    }
   }
 
   Future<List<QueuedBonItem>> listQueue() async {
     final prefs = await _getPrefs();
     final raw = prefs.getString(_storageKey);
     if (raw == null || raw.isEmpty) return [];
-    final decoded = jsonDecode(raw) as List<dynamic>;
-    return decoded
-        .map((e) => QueuedBonItem.fromJson(e as Map<String, dynamic>))
-        .toList();
+    try {
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      final items = decoded
+          .map((e) => QueuedBonItem.fromJson(e as Map<String, dynamic>))
+          .toList();
+      // Recover items left in 'uploading' by an unexpected crash/kill
+      bool changed = false;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].status == 'uploading') {
+          items[i] = items[i].copyWith(
+            status: 'failed',
+            lastError: 'Envoi interrompu — appuyez pour réessayer',
+          );
+          changed = true;
+        }
+      }
+      if (changed) {
+        await _save(items);
+      }
+      return items;
+    } catch (_) {
+      await prefs.remove(_storageKey);
+      return [];
+    }
   }
 
   Future<QueuedBonItem> enqueueCapture({
@@ -33,6 +103,12 @@ class OfflineQueueService {
     required String filename,
   }) async {
     final items = await listQueue();
+    final pendingCount = items.where((e) => e.status != 'uploaded').length;
+    if (pendingCount >= maxPendingItems) {
+      throw StateError(
+        'File hors-ligne pleine ($maxPendingItems Bons). Synchronisez avant d’ajouter.',
+      );
+    }
     final item = QueuedBonItem(
       idempotencyKey: _uuid.v4(),
       filename: filename,
@@ -49,7 +125,19 @@ class OfflineQueueService {
     final items = await listQueue();
     final idx = items.indexWhere((e) => e.idempotencyKey == updated.idempotencyKey);
     if (idx != -1) {
-      items[idx] = updated;
+      // Drop Base64 payload once uploaded so SharedPreferences stays tiny
+      items[idx] = updated.status == 'uploaded'
+          ? updated.copyWith(imageBase64: '', clearLastError: true)
+          : updated;
+      // Keep at most 5 recent uploaded confirmations
+      int uploadedSeen = 0;
+      items.removeWhere((item) {
+        if (item.status == 'uploaded') {
+          uploadedSeen++;
+          return uploadedSeen > 5;
+        }
+        return false;
+      });
       await _save(items);
     }
   }

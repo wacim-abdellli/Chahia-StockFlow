@@ -1,8 +1,9 @@
 """Sage X3 integration adapter boundary and typed preparation contracts."""
 
+from contextlib import nullcontext
 from datetime import date
 from decimal import Decimal
-from typing import Any, Literal, Protocol
+from typing import Any, ContextManager, Literal, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -14,7 +15,9 @@ class SageArticleLinePayload(BaseModel):
     line_index: int = Field(ge=1)
     article_code: str = Field(min_length=1, max_length=64)
     quantity: Decimal = Field(gt=0)
+    quantity_requested: Decimal | None = None
     unit: str = Field(min_length=1, max_length=32)
+    lot_number: str | None = None
     movement_family: str | None = None
 
 
@@ -71,3 +74,11 @@ class SageConnector(Protocol):
     def prepare_document(self, payload: SageDocumentPayload) -> SagePreparationResult:
         """Prepare one Bon as an unvalidated/draft Sage document (never final Enregistrer)."""
         ...
+
+
+def open_batch_connector_session(connector: object) -> ContextManager[None]:
+    """Reuse a persistent Playwright session across a batch if supported by `connector`."""
+    session_fn = getattr(connector, "batch_session", None)
+    if callable(session_fn):
+        return session_fn()
+    return nullcontext()

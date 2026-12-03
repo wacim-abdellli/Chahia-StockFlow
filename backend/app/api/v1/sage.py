@@ -3,6 +3,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -37,16 +38,16 @@ def get_sage_connector_dep() -> SageConnector:
 
 
 @router.get("/session", response_model=SageSessionStatus)
-def read_sage_session_status(
+async def read_sage_session_status(
     _manager: User = Depends(require_roles(RoleName.MANAGER, RoleName.ADMIN)),
     connector: SageConnector = Depends(get_sage_connector_dep),
 ) -> SageSessionStatus:
     """Inspect whether the authorized Sage browser session and UI map are ready."""
-    return connector.get_session_status()
+    return await run_in_threadpool(connector.get_session_status)
 
 
 @router.post("/batches/{batch_id}/prepare", response_model=SageBatchPrepareResponse)
-def prepare_sage_batch(
+async def prepare_sage_batch(
     batch_id: UUID,
     request: Request,
     manager: User = Depends(require_roles(RoleName.MANAGER, RoleName.ADMIN)),
@@ -54,13 +55,15 @@ def prepare_sage_batch(
     connector: SageConnector = Depends(get_sage_connector_dep),
 ) -> SageBatchPrepareResponse:
     """Sequentially prepare each approved Bon as an independent draft in Sage X3."""
+    ip_addr = get_client_ip(request)
     try:
-        return prepare_batch_in_sage(
+        return await run_in_threadpool(
+            prepare_batch_in_sage,
             db,
             batch_id=batch_id,
             connector=connector,
             manager=manager,
-            ip_address=get_client_ip(request),
+            ip_address=ip_addr,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -69,7 +72,7 @@ def prepare_sage_batch(
 
 
 @router.post("/documents/{document_id}/retry", response_model=SageMovementRead)
-def retry_sage_document(
+async def retry_sage_document(
     document_id: UUID,
     request: Request,
     manager: User = Depends(require_roles(RoleName.MANAGER, RoleName.ADMIN)),
@@ -77,13 +80,15 @@ def retry_sage_document(
     connector: SageConnector = Depends(get_sage_connector_dep),
 ) -> SageMovementRead:
     """Safely retry a failed Bon after checking whether it already exists in Sage."""
+    ip_addr = get_client_ip(request)
     try:
-        return retry_document_in_sage(
+        return await run_in_threadpool(
+            retry_document_in_sage,
             db,
             document_id=document_id,
             connector=connector,
             manager=manager,
-            ip_address=get_client_ip(request),
+            ip_address=ip_addr,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

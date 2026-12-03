@@ -40,7 +40,9 @@ class BatchStatus(StrEnum):
 
 
 ALLOWED_DOCUMENT_TRANSITIONS: dict[DocumentStatus, frozenset[DocumentStatus]] = {
-    DocumentStatus.DRAFT: frozenset({DocumentStatus.PROCESSING, DocumentStatus.FAILED}),
+    DocumentStatus.DRAFT: frozenset(
+        {DocumentStatus.PROCESSING, DocumentStatus.VERIFIED, DocumentStatus.FAILED, DocumentStatus.NEEDS_CORRECTION}
+    ),
     DocumentStatus.PROCESSING: frozenset(
         {DocumentStatus.NEEDS_CORRECTION, DocumentStatus.VERIFIED, DocumentStatus.FAILED}
     ),
@@ -70,7 +72,9 @@ ALLOWED_DOCUMENT_TRANSITIONS: dict[DocumentStatus, frozenset[DocumentStatus]] = 
         {
             DocumentStatus.PROCESSING,
             DocumentStatus.NEEDS_CORRECTION,
+            DocumentStatus.VERIFIED,
             DocumentStatus.PREPARING_IN_SAGE,
+            DocumentStatus.REJECTED,
         }
     ),
     DocumentStatus.REJECTED: frozenset(),
@@ -101,6 +105,11 @@ def validate_document_transition(
     actor_role: RoleName | None = None,
 ) -> None:
     """Validate that moving from `current` to `target` obeys workflow and role rules."""
+    if actor_role is not None and target in MANAGER_ONLY_TARGET_STATES:
+        if actor_role not in {RoleName.MANAGER, RoleName.ADMIN}:
+            raise UnauthorizedTransitionError(
+                f"Role '{actor_role}' is not authorized to transition document to '{target}'"
+            )
     if current == target:
         return
     allowed = ALLOWED_DOCUMENT_TRANSITIONS.get(current, frozenset())
@@ -108,8 +117,3 @@ def validate_document_transition(
         raise InvalidStateTransitionError(
             f"Cannot transition document from '{current}' to '{target}'"
         )
-    if actor_role is not None and target in MANAGER_ONLY_TARGET_STATES:
-        if actor_role not in {RoleName.MANAGER, RoleName.ADMIN}:
-            raise UnauthorizedTransitionError(
-                f"Role '{actor_role}' is not authorized to transition document to '{target}'"
-            )

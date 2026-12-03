@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from fastapi import UploadFile
 from PIL import Image, UnidentifiedImageError
 
 from app.core.config import get_settings
@@ -16,6 +17,8 @@ ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
     "WEBP": (".webp", "image/webp"),
 }
 MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_IMAGE_PIXELS = 40_000_000  # 40 MP hard ceiling against decompression bombs
+UPLOAD_CHUNK_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -28,19 +31,45 @@ class StoredFileInfo:
     sha256: str
 
 
+async def read_upload_limited(upload_file: UploadFile, max_bytes: int) -> bytes:
+    """Stream an UploadFile in chunks and abort before buffering oversized payloads."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload_file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Uploaded file exceeds {max_bytes // (1024 * 1024)} MB limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def validate_image_bytes(content: bytes) -> tuple[str, str]:
-    """Validate non-empty image bytes via Pillow header inspection and return (ext, mime)."""
+    """Validate non-empty image bytes via Pillow header inspection and pixel cap."""
     if not content:
         raise ValueError("Uploaded image is empty")
     if len(content) > MAX_IMAGE_BYTES:
         raise ValueError("Uploaded image exceeds 15 MB limit")
 
+    previous_max_pixels = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
         with Image.open(io.BytesIO(content)) as img:
-            img.verify()
+            width, height = img.size
+            if width <= 0 or height <= 0 or (width * height) > MAX_IMAGE_PIXELS:
+                raise ValueError("Uploaded image dimensions exceed maximum safe pixel limit")
             fmt = (img.format or "").upper()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+            img.verify()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Uploaded image exceeds maximum safe pixel limit") from exc
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, OSError) as exc:
         raise ValueError("Invalid or corrupted image file") from exc
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_max_pixels
 
     if fmt not in ALLOWED_IMAGE_FORMATS:
         raise ValueError(f"Unsupported image format '{fmt}'; allowed: JPEG, PNG, WEBP")
@@ -78,17 +107,20 @@ def save_document_attachment(
         raise ValueError("Unsafe storage path")
     doc_dir.mkdir(parents=True, exist_ok=True)
 
-    filename = f"{safe_kind}{ext}"
+    sha_hex = compute_sha256(content)
+    filename = f"{safe_kind}_{sha_hex[:12]}{ext}"
     target = (doc_dir / filename).resolve()
     if doc_dir not in target.parents:
         raise ValueError("Unsafe attachment filename")
 
-    target.write_bytes(content)
+    if not target.exists():
+        target.write_bytes(content)
+
     return StoredFileInfo(
         relative_path=str(target.relative_to(root).as_posix()),
         mime_type=mime_type,
         byte_size=len(content),
-        sha256=compute_sha256(content),
+        sha256=sha_hex,
     )
 
 
@@ -97,5 +129,5 @@ def read_attachment_bytes(relative_path: str, storage_root: str | None = None) -
     root = _safe_storage_root(storage_root)
     target = (root / relative_path).resolve()
     if root not in target.parents or not target.is_file():
-        raise FileNotFoundError(f"Attachment not found: {relative_path}")
+        raise FileNotFoundError("Attachment file not found")
     return target.read_bytes()

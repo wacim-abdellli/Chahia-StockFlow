@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.domain.state_machine import (
@@ -24,13 +24,74 @@ from app.schemas.batches import (
     BatchStatusCounts,
 )
 from app.services.audit import record_audit_log
-from app.services.documents import to_document_summary
+from app.services.documents import get_latest_return_comments, to_document_summary
 
 
-def _generate_batch_code(db: Session) -> str:
+def _generate_batch_code() -> str:
     today = datetime.now(timezone.utc).strftime("%Y%m%d")
-    count = db.scalar(select(func.count(Batch.id))) or 0
-    return f"BATCH-{today}-{count + 1:03d}-{uuid.uuid4().hex[:3].upper()}"
+    return f"BATCH-{today}-{uuid.uuid4().hex[:6].upper()}"
+
+
+def list_batches_with_counts(
+    db: Session,
+    *,
+    status_filter: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[BatchRead], int]:
+    """List warehouse batches with single-query total & registered document counts."""
+    base = select(Batch)
+    count_stmt = select(func.count(Batch.id))
+    if status_filter:
+        statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
+        if statuses:
+            base = base.where(Batch.status.in_(statuses))
+            count_stmt = count_stmt.where(Batch.status.in_(statuses))
+
+    total = db.scalar(count_stmt) or 0
+    batches = list(
+        db.scalars(base.order_by(desc(Batch.created_at)).offset(offset).limit(limit)).all()
+    )
+    if not batches:
+        return [], total
+
+    batch_ids = [b.id for b in batches]
+    rows = db.execute(
+        select(
+            BatchDocument.batch_id,
+            Document.status,
+            func.count(Document.id),
+        )
+        .join(Document, Document.id == BatchDocument.document_id)
+        .where(BatchDocument.batch_id.in_(batch_ids))
+        .group_by(BatchDocument.batch_id, Document.status)
+    ).all()
+
+    total_map: Counter[UUID] = Counter()
+    reg_map: Counter[UUID] = Counter()
+    for b_id, doc_status, cnt in rows:
+        total_map[b_id] += int(cnt)
+        if doc_status == DocumentStatus.REGISTERED_IN_SAGE.value:
+            reg_map[b_id] += int(cnt)
+
+    result = [
+        BatchRead(
+            id=b.id,
+            batch_code=b.batch_code,
+            title=b.title,
+            status=b.status,
+            target_count=b.target_count,
+            document_count=total_map.get(b.id, 0),
+            registered_count=reg_map.get(b.id, 0),
+            created_by=b.created_by,
+            approved_by=b.approved_by,
+            approved_at=b.approved_at,
+            created_at=b.created_at,
+            updated_at=b.updated_at,
+        )
+        for b in batches
+    ]
+    return result, total
 
 
 def create_batch(
@@ -40,10 +101,10 @@ def create_batch(
     target_count: int,
     actor: User,
     ip_address: str | None = None,
-) -> Batch:
+) -> BatchRead:
     """Create an open batch for up to ~50 Bons contributed by multiple workers."""
     batch = Batch(
-        batch_code=_generate_batch_code(db),
+        batch_code=_generate_batch_code(),
         title=title.strip(),
         status=BatchStatus.OPEN.value,
         target_count=target_count,
@@ -64,7 +125,7 @@ def create_batch(
     )
     db.commit()
     db.refresh(batch)
-    return batch
+    return BatchRead.model_validate(batch)
 
 
 def add_document_to_batch(
@@ -76,7 +137,11 @@ def add_document_to_batch(
     ip_address: str | None = None,
 ) -> BatchDetailRead:
     """Attach a verified Bon to an open batch, preserving 1-Bon-to-1-batch invariant."""
-    batch = db.scalar(select(Batch).where(Batch.id == batch_id))
+    use_lock = db.bind is not None and db.bind.dialect.name != "sqlite"
+    batch_stmt = select(Batch).where(Batch.id == batch_id)
+    if use_lock:
+        batch_stmt = batch_stmt.with_for_update()
+    batch = db.scalar(batch_stmt)
     if batch is None:
         raise LookupError("Batch not found")
     if batch.status != BatchStatus.OPEN.value:
@@ -91,6 +156,9 @@ def add_document_to_batch(
     )
     if existing_link is not None:
         raise FileExistsError(f"Document '{doc.document_number}' is already assigned to a batch")
+
+    if actor.role.name == RoleName.WORKER.value and doc.submitted_by != actor.id:
+        raise PermissionError("Workers may only add their own verified Bons to a batch")
 
     if doc.status != DocumentStatus.VERIFIED.value:
         raise ValueError(
@@ -138,6 +206,68 @@ def add_document_to_batch(
     return get_batch_detail(db, batch.id)
 
 
+def remove_document_from_batch(
+    db: Session,
+    *,
+    batch_id: UUID,
+    document_id: UUID,
+    actor: User,
+    ip_address: str | None = None,
+) -> BatchDetailRead:
+    """Remove a Bon from an open batch and return its status to `verified`."""
+    batch = db.scalar(select(Batch).where(Batch.id == batch_id))
+    if batch is None:
+        raise LookupError("Batch not found")
+    if batch.status != BatchStatus.OPEN.value:
+        raise ValueError(f"Documents can only be removed from an 'open' batch (current: '{batch.status}')")
+
+    link = db.scalar(
+        select(BatchDocument).where(
+            BatchDocument.batch_id == batch_id,
+            BatchDocument.document_id == document_id,
+        )
+    )
+    if link is None:
+        raise LookupError("Document is not in this batch")
+
+    doc = db.scalar(select(Document).where(Document.id == document_id))
+    if doc is None:
+        raise LookupError("Document not found")
+
+    if (
+        actor.role.name == RoleName.WORKER.value
+        and doc.submitted_by != actor.id
+        and batch.created_by != actor.id
+    ):
+        raise PermissionError("Workers may only remove their own Bons or manage their own batch")
+
+    validate_document_transition(
+        DocumentStatus(doc.status),
+        DocumentStatus.VERIFIED,
+        actor_role=RoleName(actor.role.name),
+    )
+    doc.status = DocumentStatus.VERIFIED.value
+    doc.version += 1
+    db.delete(link)
+
+    record_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_type=actor.role.name,
+        action="batch.document_removed",
+        entity_type="batch",
+        entity_id=str(batch.id),
+        details={
+            "batch_code": batch.batch_code,
+            "document_id": str(doc.id),
+            "document_number": doc.document_number,
+        },
+        ip_address=ip_address,
+    )
+    db.commit()
+    return get_batch_detail(db, batch.id)
+
+
 def submit_batch_for_review(
     db: Session,
     *,
@@ -149,6 +279,8 @@ def submit_batch_for_review(
     batch = db.scalar(select(Batch).where(Batch.id == batch_id))
     if batch is None:
         raise LookupError("Batch not found")
+    if actor.role.name == RoleName.WORKER.value and batch.created_by != actor.id:
+        raise PermissionError("Only the batch creator or a manager can submit this batch")
     if batch.status != BatchStatus.OPEN.value:
         raise ValueError(f"Batch '{batch.batch_code}' cannot be submitted from '{batch.status}'")
 
@@ -208,6 +340,9 @@ def approve_batch_for_sage(
             .where(BatchDocument.batch_id == batch_id)
         ).all()
     )
+    if not docs or not any(d.status == DocumentStatus.AWAITING_MANAGER.value for d in docs):
+        raise ValueError("Batch must contain at least one ready Bon awaiting manager approval")
+
     blocking = [
         d.document_number
         for d in docs
@@ -270,6 +405,8 @@ def reject_or_return_document(
     doc.version += 1
 
     if return_for_correction:
+        doc.verified_by = None
+        doc.verified_at = None
         link = db.scalar(
             select(BatchDocument).where(BatchDocument.document_id == doc.id)
         )
@@ -360,10 +497,29 @@ def get_batch_detail(db: Session, batch_id: UUID) -> BatchDetailRead:
         failed=status_counter.get(DocumentStatus.FAILED.value, 0),
     )
 
+    comment_map = get_latest_return_comments(db, [d.id for d in ordered_docs])
+    batch_read = BatchRead(
+        id=batch.id,
+        batch_code=batch.batch_code,
+        title=batch.title,
+        status=batch.status,
+        target_count=batch.target_count,
+        document_count=len(ordered_docs),
+        registered_count=counts.registered_in_sage,
+        created_by=batch.created_by,
+        approved_by=batch.approved_by,
+        approved_at=batch.approved_at,
+        created_at=batch.created_at,
+        updated_at=batch.updated_at,
+    )
+
     return BatchDetailRead(
-        batch=BatchRead.model_validate(batch),
+        batch=batch_read,
         counts=counts,
         contributor_usernames=usernames,
         duplicate_warnings=warnings,
-        documents=[to_document_summary(doc) for doc in ordered_docs],
+        documents=[
+            to_document_summary(doc, latest_return_comment=comment_map.get(doc.id))
+            for doc in ordered_docs
+        ],
     )

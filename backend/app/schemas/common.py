@@ -55,6 +55,22 @@ class UserCreate(BaseModel):
     role: RoleName
 
 
+class UserUpdate(BaseModel):
+    """Admin payload to update an account's name, role, active flag, or password."""
+
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    role: RoleName | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class ChangePasswordRequest(BaseModel):
+    """Authenticated user password change payload."""
+
+    current_password: str = Field(min_length=6, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class AuditLogRead(BaseModel):
     """Audit log entry returned to managers and admins."""
 

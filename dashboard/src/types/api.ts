@@ -45,7 +45,9 @@ export interface DocumentLine {
   article_id: string | null;
   entered_article_code: string | null;
   quantity: string | null;
+  quantity_requested: string | null;
   unit: string | null;
+  lot_number: string | null;
   match_type: string;
   ocr_confidence: number | null;
   match_score: number | null;
@@ -63,6 +65,26 @@ export interface CorrectionHistory {
   reason: string | null;
   corrected_by: string;
   corrected_at: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  batch_id: string | null;
+  document_id: string | null;
+  decision: string;
+  comment: string | null;
+  decided_by: string;
+  decided_at: string;
+}
+
+export interface OcrResultRecord {
+  id: string;
+  engine_name: string;
+  engine_version: string;
+  processing_ms: number | null;
+  status: string;
+  error_message: string | null;
+  created_at: string;
 }
 
 export interface DuplicateWarning {
@@ -86,6 +108,7 @@ export interface DocumentSummary {
   sage_doc_ref: string | null;
   line_count: number;
   needs_review_count: number;
+  latest_return_comment: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -114,6 +137,9 @@ export interface DocumentDetail {
     sha256: string;
   }>;
   corrections: CorrectionHistory[];
+  approvals: ApprovalRecord[];
+  latest_return_comment: string | null;
+  ocr_results: OcrResultRecord[];
   duplicate_warnings: DuplicateWarning[];
   created_at: string;
   updated_at: string;
@@ -125,6 +151,8 @@ export interface Batch {
   title: string;
   status: string;
   target_count: number;
+  document_count: number;
+  registered_count: number;
   created_by: string;
   approved_by: string | null;
   approved_at: string | null;
@@ -206,4 +234,16 @@ export interface SageBatchReport {
   rejected: number;
   can_resume: boolean;
   items: SageBatchReportItem[];
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actor_user_id: string | null;
+  actor_type: string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  details: Record<string, unknown>;
+  ip_address: string | null;
+  created_at: string;
 }

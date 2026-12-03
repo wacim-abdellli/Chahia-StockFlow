@@ -5,7 +5,16 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.batches import ApprovalRead
+
+
+def _normalize_decimal_input(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip().replace(" ", "").replace(",", ".")
+        return cleaned if cleaned else None
+    return value
 
 
 class DocumentLineRead(BaseModel):
@@ -22,7 +31,9 @@ class DocumentLineRead(BaseModel):
     article_id: UUID | None
     entered_article_code: str | None
     quantity: Decimal | None
+    quantity_requested: Decimal | None = None
     unit: str | None
+    lot_number: str | None = None
     match_type: str
     ocr_confidence: float | None
     match_score: float | None
@@ -35,8 +46,16 @@ class DocumentLineCreate(BaseModel):
 
     article_code: str = Field(min_length=1, max_length=64)
     quantity: Decimal = Field(gt=0)
+    quantity_requested: Decimal | None = Field(default=None, gt=0)
     unit: str | None = Field(default=None, max_length=32)
+    lot_number: str | None = Field(default=None, max_length=64)
     reason: str | None = Field(default="manual_line_addition", max_length=255)
+    expected_version: int | None = None
+
+    @field_validator("quantity", "quantity_requested", mode="before")
+    @classmethod
+    def _coerce_comma_decimal(cls, value: Any) -> Any:
+        return _normalize_decimal_input(value)
 
 
 class DocumentLineUpdate(BaseModel):
@@ -44,8 +63,16 @@ class DocumentLineUpdate(BaseModel):
 
     article_code: str | None = Field(default=None, min_length=1, max_length=64)
     quantity: Decimal | None = Field(default=None, gt=0)
+    quantity_requested: Decimal | None = Field(default=None, gt=0)
     unit: str | None = Field(default=None, min_length=1, max_length=32)
+    lot_number: str | None = Field(default=None, max_length=64)
     reason: str | None = Field(default=None, max_length=255)
+    expected_version: int | None = None
+
+    @field_validator("quantity", "quantity_requested", mode="before")
+    @classmethod
+    def _coerce_comma_decimal(cls, value: Any) -> Any:
+        return _normalize_decimal_input(value)
 
 
 class DocumentHeaderUpdate(BaseModel):
@@ -56,6 +83,7 @@ class DocumentHeaderUpdate(BaseModel):
     bon_date: date | None = None
     has_signature: bool | None = None
     reason: str | None = Field(default=None, max_length=255)
+    expected_version: int | None = None
 
 
 class CorrectionHistoryRead(BaseModel):
@@ -129,6 +157,7 @@ class DocumentSummaryRead(BaseModel):
     sage_doc_ref: str | None
     line_count: int = 0
     needs_review_count: int = 0
+    latest_return_comment: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -153,6 +182,9 @@ class DocumentDetailRead(BaseModel):
     lines: list[DocumentLineRead]
     attachments: list[AttachmentRead]
     corrections: list[CorrectionHistoryRead]
+    approvals: list[ApprovalRead] = Field(default_factory=list)
+    latest_return_comment: str | None = None
+    ocr_results: list[OcrResultRead] = Field(default_factory=list)
     duplicate_warnings: list[DuplicateWarning] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
@@ -164,3 +196,9 @@ class DocumentUploadResponse(BaseModel):
     document: DocumentDetailRead
     idempotent_replay: bool
     duplicate_warnings: list[DuplicateWarning]
+
+
+from app.schemas.batches import BatchDetailRead as _BatchDetailRead  # noqa: E402
+
+_BatchDetailRead.model_rebuild(_types_namespace={"DocumentSummaryRead": DocumentSummaryRead})
+

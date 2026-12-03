@@ -18,6 +18,7 @@ void main() {
   test('OfflineQueueService persists and updates failed captures for retry', () async {
     SharedPreferences.setMockInitialValues({});
     final queue = OfflineQueueService();
+    queue.setUserScope('worker1');
 
     final mockClient = MockClient((request) async {
       return http.Response('{"detail":"Network offline"}', 503);
@@ -37,7 +38,7 @@ void main() {
     expect(stored.first.idempotencyKey, queued.idempotencyKey);
   });
 
-  testWidgets('Worker login flow navigates to Capture, Verify, and Lots tabs', (tester) async {
+  testWidgets('Worker login flow navigates to 4 tabs including Mes Bons', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final mockClient = MockClient((request) async {
       if (request.url.path == '/api/v1/auth/login') {
@@ -58,10 +59,9 @@ void main() {
           200,
         );
       }
-      if (request.url.path == '/api/v1/catalogue/sections') {
-        return http.Response(jsonEncode([]), 200);
-      }
-      if (request.url.path == '/api/v1/batches') {
+      if (request.url.path == '/api/v1/catalogue/sections' ||
+          request.url.path == '/api/v1/batches' ||
+          request.url.path == '/api/v1/documents') {
         return http.Response(jsonEncode([]), 200);
       }
       return http.Response('{}', 404);
@@ -84,15 +84,42 @@ void main() {
     expect(find.text('StockFlow — Magasinier 1'), findsOneWidget);
     expect(find.text('Capture'), findsOneWidget);
     expect(find.text('Vérifier'), findsOneWidget);
+    expect(find.text('Mes Bons'), findsOneWidget);
     expect(find.text('Lots'), findsOneWidget);
   });
 
-  testWidgets('VerificationScreen highlights extracted lines and confirms Bon', (tester) async {
+  testWidgets('VerificationScreen highlights lines, deletes spurious line, and confirms Bon', (tester) async {
     bool confirmedCalled = false;
+    bool deleteCalled = false;
     final mockClient = MockClient((request) async {
       if (request.url.path == '/api/v1/catalogue/sections') {
         return http.Response(
           jsonEncode([{'id': 1, 'code': 'ABAT', 'name': 'Abattage'}]),
+          200,
+        );
+      }
+      if (request.url.path == '/api/v1/documents/doc1/lines/l2' && request.method == 'DELETE') {
+        deleteCalled = true;
+        return http.Response(
+          jsonEncode({
+            'id': 'doc1',
+            'document_number': 'BON-2026-0001',
+            'section_id': 1,
+            'status': 'needs_correction',
+            'lines': [
+              {
+                'id': 'l1',
+                'line_index': 1,
+                'entered_article_code': 'ART-102',
+                'quantity': '3',
+                'unit': 'BOITE',
+                'match_type': 'exact',
+                'needs_review': false,
+                'is_confirmed': false,
+              }
+            ],
+            'duplicate_warnings': [],
+          }),
           200,
         );
       }
@@ -113,11 +140,12 @@ void main() {
       return http.Response('{}', 404);
     });
     final api = StockFlowApiClient(baseUrl: 'http://localhost:8000', httpClient: mockClient);
-    const doc = DocumentDetailModel(
+    DocumentDetailModel currentDoc = const DocumentDetailModel(
       id: 'doc1',
       documentNumber: 'BON-2026-0001',
       sectionId: 1,
       status: 'needs_correction',
+      latestReturnComment: 'Vérifier quantité servie',
       lines: [
         DocumentLineModel(
           id: 'l1',
@@ -130,25 +158,46 @@ void main() {
           needsReview: false,
           isConfirmed: false,
         ),
+        DocumentLineModel(
+          id: 'l2',
+          lineIndex: 2,
+          rawOcrCode: 'NOISE',
+          enteredArticleCode: 'NOISE',
+          quantity: '1',
+          unit: 'UN',
+          matchType: 'unmatched',
+          needsReview: true,
+          isConfirmed: false,
+        ),
       ],
       duplicateWarnings: [],
     );
 
     await tester.pumpWidget(
       MaterialApp(
-        home: Scaffold(
-          body: VerificationScreen(
-            apiClient: api,
-            document: doc,
-            onDocumentUpdated: (_) {},
-            onDocumentConfirmed: (_) {},
+        home: StatefulBuilder(
+          builder: (ctx, setState) => Scaffold(
+            body: VerificationScreen(
+              apiClient: api,
+              document: currentDoc,
+              onDocumentUpdated: (updated) => setState(() => currentDoc = updated),
+              onDocumentConfirmed: (_) {},
+            ),
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
 
+    expect(find.text('Motif du Chef : Vérifier quantité servie'), findsOneWidget);
     expect(find.text('ART-102'), findsOneWidget);
+
+    await tester.drag(find.byType(ListView), const Offset(0, -350));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Supprimer ligne').last);
+    await tester.pumpAndSettle();
+    expect(deleteCalled, isTrue);
+
     await tester.tap(find.byKey(const Key('confirm_bon_button')));
     await tester.pumpAndSettle();
     expect(confirmedCalled, isTrue);

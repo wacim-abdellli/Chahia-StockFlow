@@ -3,12 +3,25 @@
 from decimal import Decimal
 from uuid import UUID
 
+import jwt
 from mcp.server.fastmcp import FastMCP
 
 from app.agent import tools
+from app.core.security import decode_access_token, is_token_revoked
 from app.db.session import SessionLocal
 
 mcp = FastMCP("chahia-stockflow")
+
+
+def _verify_mcp_actor(bearer_token: str) -> UUID:
+    """Authenticate an MCP mutation strictly from a valid non-revoked StockFlow JWT."""
+    try:
+        claims = decode_access_token(bearer_token)
+        if is_token_revoked(claims.get("jti")):
+            raise PermissionError("Token has been revoked")
+        return UUID(str(claims["sub"]))
+    except (jwt.PyJWTError, ValueError, KeyError) as exc:
+        raise PermissionError("Valid StockFlow JWT bearer_token is required") from exc
 
 
 @mcp.tool()
@@ -34,7 +47,7 @@ def validate_document(document_id: str) -> dict:
 
 @mcp.tool()
 def correct_document_line(
-    actor_user_id: str,
+    bearer_token: str,
     document_id: str,
     line_id: str,
     article_code: str | None = None,
@@ -42,11 +55,12 @@ def correct_document_line(
     unit: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    """Record an audited human correction to a Bon line."""
+    """Record an audited human correction to a Bon line authenticated by JWT."""
+    actor_id = _verify_mcp_actor(bearer_token)
     with SessionLocal() as db:
         res = tools.correct_document_line(
             db,
-            actor_user_id=UUID(actor_user_id),
+            actor_user_id=actor_id,
             document_id=UUID(document_id),
             line_id=UUID(line_id),
             article_code=article_code,
@@ -58,11 +72,12 @@ def correct_document_line(
 
 
 @mcp.tool()
-def confirm_document(actor_user_id: str, document_id: str) -> dict:
-    """Confirm a validated Bon de sortie as `verified`."""
+def confirm_document(bearer_token: str, document_id: str) -> dict:
+    """Confirm a validated Bon de sortie as `verified` authenticated by JWT."""
+    actor_id = _verify_mcp_actor(bearer_token)
     with SessionLocal() as db:
         return tools.confirm_document(
-            db, actor_user_id=UUID(actor_user_id), document_id=UUID(document_id)
+            db, actor_user_id=actor_id, document_id=UUID(document_id)
         ).model_dump(mode="json")
 
 

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.config import get_settings
 from app.domain.state_machine import DocumentStatus, RoleName
 from app.models.auth import User
 from app.models.batches import Approval, Batch, BatchDocument
@@ -105,9 +106,13 @@ def process_document_image(
     client_idempotency_key: UUID,
     ocr_engine: OcrEngine | None = None,
 ) -> DocumentDetailRead:
-    """Tool 3: Ingest a Bon image file and execute local preprocessing + OCR."""
+    """Tool 3: Ingest a Bon image file confined under `storage_root` and execute OCR."""
     actor = _load_actor(db, actor_user_id)
-    image_bytes = Path(image_path).read_bytes()
+    storage_root = Path(get_settings().storage_root).resolve()
+    resolved = Path(image_path).resolve()
+    if storage_root not in resolved.parents or not resolved.is_file():
+        raise PermissionError("image_path must point to a valid file inside STORAGE_ROOT")
+    image_bytes = resolved.read_bytes()
     res = ingest_bon_image(
         db,
         user=actor,
