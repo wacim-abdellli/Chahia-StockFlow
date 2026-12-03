@@ -56,6 +56,8 @@ class StockFlowRepository {
   Future<(QueuedBonItem, DocumentDetailModel?)> captureAndUploadOrQueue({
     required Uint8List imageBytes,
     required String filename,
+    bool runOcr = true,
+    int rotateDeg = 0,
   }) async {
     final queued = await queueService.enqueueCapture(
       imageBytes: imageBytes,
@@ -67,6 +69,8 @@ class StockFlowRepository {
         bytes: imageBytes,
         filename: filename,
         idempotencyKey: queued.idempotencyKey,
+        runOcr: runOcr,
+        rotateDeg: rotateDeg,
       );
       final done = queued.copyWith(
         status: 'uploaded',

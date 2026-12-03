@@ -69,6 +69,7 @@ async def upload_bon_document(
     idempotency_key: UUID = Header(..., alias="Idempotency-Key"),
     run_ocr: bool = Query(default=True),
     async_ocr: bool = Query(default=False),
+    rotate_deg: int = Query(default=0),
     caller: User = Depends(require_roles(RoleName.WORKER, RoleName.MANAGER, RoleName.ADMIN)),
     db: Session = Depends(get_db),
     ocr_engine: OcrEngine = Depends(get_ocr_engine_dep),
@@ -94,6 +95,7 @@ async def upload_bon_document(
             ocr_engine=ocr_engine,
             ip_address=ip_addr,
             run_ocr=run_ocr and not async_ocr,
+            rotate_deg=rotate_deg,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -389,6 +391,7 @@ async def reprocess_bon_ocr(
     document_id: UUID,
     request: Request,
     async_mode: bool = Query(default=False),
+    rotate_deg: int = Query(default=0),
     caller: User = Depends(require_roles(RoleName.WORKER, RoleName.MANAGER, RoleName.ADMIN)),
     db: Session = Depends(get_db),
     ocr_engine: OcrEngine = Depends(get_ocr_engine_dep),
@@ -417,6 +420,7 @@ async def reprocess_bon_ocr(
             actor=caller,
             ocr_engine=ocr_engine,
             ip_address=get_client_ip(request),
+            rotate_deg=rotate_deg,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc

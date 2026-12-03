@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-MAX_OCR_DIMENSION = 1600  # Downscale huge phone camera photos for fast CPU OCR
+MAX_OCR_DIMENSION = 1280  # Downscale huge phone camera photos for fast CPU OCR
 MAX_DECODE_PIXELS = 40_000_000
 
 
@@ -118,6 +118,30 @@ def _estimate_and_correct_skew(gray: np.ndarray) -> tuple[np.ndarray, float]:
         borderMode=cv2.BORDER_REPLICATE,
     )
     return rotated, round(angle, 2)
+
+
+def rotate_image_bytes_clockwise(raw_bytes: bytes, degrees: int, output_format: str = "JPEG") -> bytes:
+    """Apply EXIF orientation and rotate image clockwise by a multiple of 90 degrees."""
+    normalized = degrees % 360
+    if normalized not in {0, 90, 180, 270}:
+        raise ValueError("rotate_deg must be 0, 90, 180, or 270")
+    previous_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_DECODE_PIXELS
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+            if pil_img.width * pil_img.height > MAX_DECODE_PIXELS:
+                raise ValueError("Image exceeds safe pixel count")
+            transposed = ImageOps.exif_transpose(pil_img)
+            rgb_img = transposed.convert("RGB")
+            if normalized:
+                rgb_img = rgb_img.rotate(-normalized, expand=True)
+            out = io.BytesIO()
+            fmt = "PNG" if output_format.upper() == "PNG" else "JPEG"
+            save_kwargs = {"quality": 90} if fmt == "JPEG" else {}
+            rgb_img.save(out, format=fmt, **save_kwargs)
+            return out.getvalue()
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_max
 
 
 def preprocess_bon_image(raw_bytes: bytes) -> PreprocessedImageResult:

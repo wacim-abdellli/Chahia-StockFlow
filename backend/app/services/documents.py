@@ -30,7 +30,7 @@ from app.models.documents import (
 )
 from app.ocr.engine import OcrEngine, OcrOutput, get_ocr_engine
 from app.ocr.parser import parse_ocr_output
-from app.ocr.preprocessor import preprocess_bon_image
+from app.ocr.preprocessor import preprocess_bon_image, rotate_image_bytes_clockwise
 from app.schemas.batches import ApprovalRead
 from app.schemas.documents import (
     AttachmentRead,
@@ -204,6 +204,7 @@ def ingest_bon_image(
     ocr_engine: OcrEngine | None = None,
     ip_address: str | None = None,
     run_ocr: bool = True,
+    rotate_deg: int = 0,
 ) -> DocumentUploadResponse:
     """Persist immutable Bon image, detect duplicates, and run OpenCV + OCR extraction."""
     existing = db.scalar(
@@ -227,6 +228,10 @@ def ingest_bon_image(
         )
 
     ext, mime_type = validate_image_bytes(image_bytes)
+    if rotate_deg % 360 != 0:
+        out_fmt = "PNG" if ext == ".png" else "JPEG"
+        image_bytes = rotate_image_bytes_clockwise(image_bytes, rotate_deg, output_format=out_fmt)
+        ext, mime_type = validate_image_bytes(image_bytes)
     image_sha = compute_sha256(image_bytes)
 
     doc_id = uuid.uuid4()
@@ -856,6 +861,7 @@ def reprocess_document_ocr(
     actor: User,
     ocr_engine: OcrEngine | None = None,
     ip_address: str | None = None,
+    rotate_deg: int = 0,
 ) -> Document:
     """Re-run OpenCV preprocessing and OCR on an unconfirmed/failed Bon image."""
     assert_document_access(doc, actor)
@@ -871,6 +877,24 @@ def reprocess_document_ocr(
     if orig is None:
         raise FileNotFoundError("Original image attachment missing")
     raw_bytes = read_attachment_bytes(orig.storage_path)
+
+    if rotate_deg % 360 != 0:
+        ext, _ = validate_image_bytes(raw_bytes)
+        out_fmt = "PNG" if ext == ".png" else "JPEG"
+        raw_bytes = rotate_image_bytes_clockwise(raw_bytes, rotate_deg, output_format=out_fmt)
+        ext, mime_type = validate_image_bytes(raw_bytes)
+        rotated_file = save_document_attachment(
+            document_id=doc.id,
+            kind="original",
+            content=raw_bytes,
+            ext=ext,
+            mime_type=mime_type,
+        )
+        orig.storage_path = rotated_file.relative_path
+        orig.mime_type = rotated_file.mime_type
+        orig.byte_size = rotated_file.byte_size
+        orig.sha256 = rotated_file.sha256
+        doc.image_sha256 = rotated_file.sha256
 
     for line in list(doc.lines):
         db.delete(line)

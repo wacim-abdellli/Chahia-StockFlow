@@ -82,7 +82,7 @@ class PaddleOcrEngine:
             try:
                 self._ocr = PaddleOCR(
                     lang=self.lang,
-                    use_doc_orientation_classify=False,
+                    use_doc_orientation_classify=True,
                     use_doc_unwarping=False,
                     use_textline_orientation=True,
                     enable_mkldnn=False,

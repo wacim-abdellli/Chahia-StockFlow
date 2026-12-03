@@ -263,3 +263,52 @@ def test_real_chahia_demande_approvisionnement_qte_servit_parsing(
         assert lines[1]["needs_review"] is False
     finally:
         client.app.dependency_overrides.pop(get_ocr_engine_dep, None)  # type: ignore[attr-defined]
+
+
+def test_upload_without_ocr_and_rotate_90_reprocess(
+    client: TestClient,
+    sample_users: dict[str, User],
+    db_session: Session,
+    isolated_storage: Path,
+) -> None:
+    import io as _io
+    from PIL import Image as _Image
+
+    _seed_catalogue(db_session)
+    worker_token = _login(client, "worker1", "WorkerPass123!")
+
+    buf = _io.BytesIO()
+    _Image.new("RGB", (120, 60), color=(255, 255, 255)).save(buf, format="PNG")
+
+    up = client.post(
+        "/api/v1/documents?run_ocr=false&rotate_deg=90",
+        headers={"Authorization": f"Bearer {worker_token}", "Idempotency-Key": str(uuid.uuid4())},
+        files={"file": ("rot.png", buf.getvalue(), "image/png")},
+    )
+    assert up.status_code == 201, up.text
+    doc = up.json()["document"]
+    assert doc["status"] == "draft"
+
+    orig_resp = client.get(
+        f"/api/v1/documents/{doc['id']}/image/original",
+        headers={"Authorization": f"Bearer {worker_token}"},
+    )
+    assert orig_resp.status_code == 200
+    with _Image.open(_io.BytesIO(orig_resp.content)) as im:
+        assert im.size == (60, 120)
+
+    client.app.dependency_overrides[get_ocr_engine_dep] = lambda: FakeOcrEngine([])  # type: ignore[attr-defined]
+    try:
+        rep = client.post(
+            f"/api/v1/documents/{doc['id']}/reprocess?rotate_deg=90",
+            headers={"Authorization": f"Bearer {worker_token}"},
+        )
+        assert rep.status_code == 200, rep.text
+        orig_after = client.get(
+            f"/api/v1/documents/{doc['id']}/image/original",
+            headers={"Authorization": f"Bearer {worker_token}"},
+        )
+        with _Image.open(_io.BytesIO(orig_after.content)) as im2:
+            assert im2.size == (120, 60)
+    finally:
+        client.app.dependency_overrides.pop(get_ocr_engine_dep, None)  # type: ignore[attr-defined]

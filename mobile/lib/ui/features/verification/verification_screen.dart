@@ -12,100 +12,134 @@ class VerificationScreen extends StatefulWidget {
     super.key,
     required this.apiClient,
     required this.document,
+    required this.activeBatch,
+    this.initialImageBytes,
+    this.initialImageDocId,
     required this.onDocumentUpdated,
-    required this.onDocumentConfirmed,
-    this.onDocumentDeleted,
-    this.onGoToCapture,
-    this.activeBatch,
+    required this.onDocumentDeleted,
+    required this.onBackToCapture,
+    required this.onGoToDocuments,
     this.onAutoAttachedToBatch,
+    this.onOpenBatchTab,
   });
 
   final StockFlowApiClient apiClient;
   final DocumentDetailModel? document;
-  final void Function(DocumentDetailModel doc) onDocumentUpdated;
-  final void Function(DocumentDetailModel doc) onDocumentConfirmed;
-  final void Function(String documentId)? onDocumentDeleted;
-  final VoidCallback? onGoToCapture;
   final BatchSummaryModel? activeBatch;
-  final void Function(BatchSummaryModel updatedBatch)? onAutoAttachedToBatch;
+  final Uint8List? initialImageBytes;
+  final String? initialImageDocId;
+  final void Function(DocumentDetailModel updated) onDocumentUpdated;
+  final void Function(String deletedDocId) onDocumentDeleted;
+  final VoidCallback onBackToCapture;
+  final VoidCallback onGoToDocuments;
+  final void Function(BatchSummaryModel batch)? onAutoAttachedToBatch;
+  final VoidCallback? onOpenBatchTab;
 
   @override
   State<VerificationScreen> createState() => _VerificationScreenState();
 }
 
 class _VerificationScreenState extends State<VerificationScreen> {
-  List<SectionModel> _sections = [];
-  bool _sectionsLoading = false;
-  bool _busy = false;
-  String? _error;
-
-  bool _showImage = true;
+  final TextEditingController _paperBonCtrl = TextEditingController();
+  List<SectionModel> _sections = const [];
+  Uint8List? _imageBytes;
   String _imageKind = 'original';
   String? _loadedImageDocId;
   String? _loadedImageKind;
-  Uint8List? _imageBytes;
   bool _loadingImage = false;
+  bool _busy = false;
+  String? _busyMessage;
+  bool _paperBonDirty = false;
 
-  late final TextEditingController _paperBonController;
+  static const Set<String> _editableStatuses = {
+    'draft',
+    'needs_correction',
+    'verified',
+    'failed',
+  };
 
   @override
   void initState() {
     super.initState();
-    _paperBonController = TextEditingController(
-      text: widget.document?.paperBonNumber ?? '',
-    );
     _loadSections();
-    _loadDocumentImage();
+    _syncFromWidget(forceImageReload: true);
   }
 
   @override
   void didUpdateWidget(covariant VerificationScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.document?.id != oldWidget.document?.id) {
-      _error = null;
-      _paperBonController.text = widget.document?.paperBonNumber ?? '';
-      _imageBytes = null;
-      _loadedImageDocId = null;
-      if (_sections.isEmpty) _loadSections();
-      _loadDocumentImage();
-    } else if (widget.document?.paperBonNumber !=
-            oldWidget.document?.paperBonNumber &&
-        _paperBonController.text != (widget.document?.paperBonNumber ?? '')) {
-      _paperBonController.text = widget.document?.paperBonNumber ?? '';
+    final docChanged = oldWidget.document?.id != widget.document?.id;
+    final verChanged = oldWidget.document?.version != widget.document?.version;
+    if (docChanged || verChanged) {
+      _syncFromWidget(forceImageReload: docChanged);
     }
   }
 
   @override
   void dispose() {
-    _paperBonController.dispose();
+    _paperBonCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadSections() async {
-    if (_sectionsLoading) return;
-    _sectionsLoading = true;
-    try {
-      final list = await widget.apiClient.listSections();
-      if (mounted) setState(() => _sections = list);
-    } catch (_) {
-      // Handled gracefully with retry button if still empty
-    } finally {
-      _sectionsLoading = false;
+  void _syncFromWidget({required bool forceImageReload}) {
+    final doc = widget.document;
+    if (doc == null) {
+      _paperBonCtrl.clear();
+      _paperBonDirty = false;
+      _imageBytes = null;
+      _loadedImageDocId = null;
+      _loadedImageKind = null;
+      return;
+    }
+
+    final nextText = doc.paperBonNumber ?? '';
+    if (_paperBonCtrl.text != nextText) {
+      _paperBonCtrl.text = nextText;
+      _paperBonDirty = false;
+    }
+
+    if (forceImageReload) {
+      if (widget.initialImageBytes != null &&
+          widget.initialImageDocId == doc.id) {
+        _imageBytes = widget.initialImageBytes;
+        _imageKind = 'original';
+        _loadedImageDocId = doc.id;
+        _loadedImageKind = 'original';
+        _loadingImage = false;
+      } else {
+        _imageBytes = null;
+        _loadedImageDocId = null;
+        _loadedImageKind = null;
+        _imageKind = doc.hasOriginalImage ? 'original' : 'preprocessed';
+        _loadDocumentImage();
+      }
     }
   }
 
-  Future<void> _loadDocumentImage() async {
+  Future<void> _loadSections() async {
+    try {
+      final list = await widget.apiClient.listSections();
+      if (!mounted) return;
+      setState(() => _sections = list);
+    } catch (_) {
+      // Errors surface if user retries or opens section selector.
+    }
+  }
+
+  Future<void> _loadDocumentImage({bool force = false}) async {
     final doc = widget.document;
     if (doc == null) return;
     if (!doc.hasOriginalImage && !doc.hasPreprocessedImage) return;
     final kind = (_imageKind == 'preprocessed' && doc.hasPreprocessedImage)
         ? 'preprocessed'
         : 'original';
-    if (_loadedImageDocId == doc.id &&
+    if (!force &&
+        _loadedImageDocId == doc.id &&
         _loadedImageKind == kind &&
         _imageBytes != null) {
       return;
     }
+
     setState(() => _loadingImage = true);
     try {
       final bytes = await widget.apiClient.fetchDocumentImage(doc.id, kind: kind);
@@ -116,16 +150,27 @@ class _VerificationScreenState extends State<VerificationScreen> {
         _loadedImageKind = kind;
       });
     } catch (_) {
-      if (mounted && widget.document?.id == doc.id) {
-        setState(() => _imageBytes = null);
-      }
+      // Image optional in UI; user can still inspect & edit extracted lines.
     } finally {
       if (mounted) setState(() => _loadingImage = false);
     }
   }
 
-  String _normalizeDecimal(String raw) {
-    return raw.trim().replaceAll(' ', '').replaceAll(',', '.');
+  bool get _isEditable {
+    final doc = widget.document;
+    return doc != null && _editableStatuses.contains(doc.status);
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _updateHeader({
@@ -133,12 +178,13 @@ class _VerificationScreenState extends State<VerificationScreen> {
     String? paperBonNumber,
     String? bonDate,
     bool? hasSignature,
+    String? feedback,
   }) async {
     final doc = widget.document;
-    if (doc == null || _busy) return;
+    if (doc == null || !_isEditable) return;
     setState(() {
       _busy = true;
-      _error = null;
+      _busyMessage = 'Enregistrement…';
     });
     try {
       final updated = await widget.apiClient.updateHeader(
@@ -148,17 +194,25 @@ class _VerificationScreenState extends State<VerificationScreen> {
         bonDate: bonDate,
         hasSignature: hasSignature,
       );
-      if (mounted) widget.onDocumentUpdated(updated);
+      if (!mounted) return;
+      _paperBonDirty = false;
+      widget.onDocumentUpdated(updated);
+      if (feedback != null) _showSnack(feedback);
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
+      _showSnack(formatFriendlyError(err));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+        });
+      }
     }
   }
 
   Future<void> _pickBonDate() async {
     final doc = widget.document;
-    if (doc == null || !doc.isEditable || _busy) return;
+    if (doc == null || !_isEditable) return;
     final initial =
         DateTime.tryParse(doc.bonDate ?? '') ?? DateTime.now();
     final picked = await showDatePicker(
@@ -167,241 +221,247 @@ class _VerificationScreenState extends State<VerificationScreen> {
       firstDate: DateTime(2020),
       lastDate: DateTime(2035),
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     final iso =
-        '${picked.year.toString().padLeft(4, '0')}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
+        '${picked.year}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
     await _updateHeader(bonDate: iso);
   }
 
   Future<void> _openLineEditor({DocumentLineModel? existingLine}) async {
     final doc = widget.document;
-    if (doc == null || !doc.isEditable || _busy) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-
-    List<ArticleModel> initialSuggestions = [];
-    try {
-      if (existingLine != null) {
-        initialSuggestions = await widget.apiClient.matchArticleCandidates(
-          code: existingLine.enteredArticleCode ?? existingLine.rawOcrCode,
-          designation: existingLine.rawOcrDesignation,
-        );
-      } else {
-        initialSuggestions = await widget.apiClient.searchArticles('');
-      }
-    } catch (_) {
-      initialSuggestions = [];
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-    if (!mounted) return;
-
-    final result = await showModalBottomSheet<
-        ({String code, String qty, String unit, String lot})>(
+    if (doc == null || !_isEditable) return;
+    await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (_) => _LineEditorSheet(
         apiClient: widget.apiClient,
+        documentId: doc.id,
         existingLine: existingLine,
-        initialSuggestions: initialSuggestions,
-        normalizeDecimal: _normalizeDecimal,
+        onSaved: (updated) => widget.onDocumentUpdated(updated),
       ),
     );
-
-    if (result == null || !mounted) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      final DocumentDetailModel updated;
-      if (existingLine != null) {
-        updated = await widget.apiClient.correctLine(
-          documentId: doc.id,
-          lineId: existingLine.id,
-          articleCode: result.code,
-          quantity: result.qty,
-          unit: result.unit.isEmpty ? null : result.unit,
-          lotNumber: result.lot.isEmpty ? null : result.lot,
-        );
-      } else {
-        updated = await widget.apiClient.addLine(
-          documentId: doc.id,
-          articleCode: result.code,
-          quantity: result.qty,
-          unit: result.unit.isEmpty ? null : result.unit,
-          lotNumber: result.lot.isEmpty ? null : result.lot,
-        );
-      }
-      if (mounted) widget.onDocumentUpdated(updated);
-    } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _deleteLine(DocumentLineModel line) async {
     final doc = widget.document;
-    if (doc == null || !doc.isEditable || _busy) return;
+    if (doc == null || !_isEditable) return;
     setState(() {
       _busy = true;
-      _error = null;
+      _busyMessage = 'Suppression…';
     });
     try {
       final updated = await widget.apiClient.deleteLine(
         documentId: doc.id,
         lineId: line.id,
       );
-      if (mounted) widget.onDocumentUpdated(updated);
+      if (!mounted) return;
+      widget.onDocumentUpdated(updated);
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
+      _showSnack(formatFriendlyError(err));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+        });
+      }
     }
   }
 
-  Future<void> _reprocessOcr() async {
+  Future<void> _reprocessOcr({int rotateDeg = 0}) async {
     final doc = widget.document;
-    if (doc == null || _busy) return;
+    if (doc == null || doc.status == 'verified') return;
     setState(() {
       _busy = true;
-      _error = null;
+      _busyMessage = rotateDeg != 0
+          ? 'Rotation et lecture OCR…'
+          : 'Nouvelle lecture OCR…';
     });
     try {
-      final updated = await widget.apiClient.reprocessOcr(doc.id);
+      final updated = await widget.apiClient.reprocessOcr(
+        doc.id,
+        rotateDeg: rotateDeg,
+      );
       if (!mounted) return;
       widget.onDocumentUpdated(updated);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('OCR relancé avec succès.')),
+      _imageBytes = null;
+      _loadedImageDocId = null;
+      _loadedImageKind = null;
+      await _loadDocumentImage(force: true);
+      if (!mounted) return;
+      _showSnack(
+        rotateDeg != 0
+            ? 'Photo pivotée et analysée.'
+            : 'Analyse OCR terminée.',
       );
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
+      _showSnack(formatFriendlyError(err));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+        });
+      }
     }
   }
 
   Future<void> _deleteCurrentBon() async {
     final doc = widget.document;
-    if (doc == null || _busy) return;
-    final ok = await showDialog<bool>(
+    if (doc == null) return;
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Supprimer ce Bon ?'),
         content: Text(
-          'Voulez-vous supprimer définitivement ${doc.documentNumber} ?',
+          'Le Bon ${doc.documentNumber} sera supprimé définitivement.',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Annuler'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFFDC2626),
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
+            style: FilledButton.styleFrom(backgroundColor: StockFlowTheme.rose),
+            onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('Supprimer'),
           ),
         ],
       ),
     );
-    if (ok != true || !mounted) return;
+    if (confirmed != true || !mounted) return;
+
     setState(() {
       _busy = true;
-      _error = null;
+      _busyMessage = 'Suppression…';
     });
     try {
       await widget.apiClient.deleteDocument(doc.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Bon ${doc.documentNumber} supprimé.')),
-      );
-      widget.onDocumentDeleted?.call(doc.id);
+      widget.onDocumentDeleted(doc.id);
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
+      _showSnack(formatFriendlyError(err));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+        });
+      }
     }
   }
 
   Future<void> _confirmDocument() async {
     final doc = widget.document;
-    if (doc == null || _busy) return;
+    if (doc == null) return;
+
+    // Validate clearly before server call so operator knows exact missing item.
+    if (doc.sectionId == null) {
+      _showSnack('Choisissez d\'abord une Section / Département.');
+      return;
+    }
+    if (doc.lines.isEmpty) {
+      _showSnack('Ajoutez au moins un article avant de confirmer.');
+      return;
+    }
+    final unlinked = doc.lines.where((l) {
+      final parsedQty = double.tryParse((l.quantity ?? '').replaceAll(',', '.'));
+      return l.enteredArticleCode == null ||
+          l.enteredArticleCode!.isEmpty ||
+          parsedQty == null ||
+          parsedQty <= 0;
+    });
+    if (unlinked.isNotEmpty) {
+      _showSnack('Touchez chaque ligne jaune pour choisir son article et sa quantité.');
+      return;
+    }
+
     setState(() {
       _busy = true;
-      _error = null;
+      _busyMessage = 'Confirmation…';
     });
     try {
-      final confirmed = await widget.apiClient.confirmDocument(doc.id);
+      // Save paper Bon number if user edited it without tapping outside/check.
+      final typedPaper = _paperBonCtrl.text.trim();
+      var currentDoc = doc;
+      if (_paperBonDirty && typedPaper != (doc.paperBonNumber ?? '')) {
+        currentDoc = await widget.apiClient.updateHeader(
+          documentId: doc.id,
+          paperBonNumber: typedPaper,
+        );
+      }
+
+      final confirmed = currentDoc.status == 'verified'
+          ? currentDoc
+          : await widget.apiClient.confirmDocument(currentDoc.id);
       if (!mounted) return;
 
-      // Optionally attach immediately to active open batch in turbo workflow!
-      final activeBatch = widget.activeBatch;
-      if (activeBatch != null && activeBatch.status == 'open') {
+      final batch = widget.activeBatch;
+      if (batch != null && batch.status == 'open') {
         try {
           final updatedBatch = await widget.apiClient.addDocumentToBatch(
-            batchId: activeBatch.id,
+            batchId: batch.id,
             documentId: confirmed.id,
           );
-          if (!mounted) return;
-          widget.onAutoAttachedToBatch?.call(updatedBatch);
           final refreshedDoc = await widget.apiClient.getDocument(confirmed.id);
           if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Bon ${confirmed.documentNumber} confirmé et ajouté à ${updatedBatch.batchCode}.',
-              ),
-            ),
-          );
-          widget.onDocumentConfirmed(refreshedDoc);
+          widget.onDocumentUpdated(refreshedDoc);
+          widget.onAutoAttachedToBatch?.call(updatedBatch);
+          _showSnack('Confirmé et ajouté à ${updatedBatch.batchCode}.');
           return;
-        } catch (_) {
-          // Fall through to standard verified navigation if batch attach fails
+        } catch (attachErr) {
+          widget.onDocumentUpdated(confirmed);
+          _showSnack(
+            'Bon confirmé (${formatFriendlyError(attachErr)}).',
+          );
+          return;
         }
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Bon ${confirmed.documentNumber} confirmé !')),
-      );
-      widget.onDocumentConfirmed(confirmed);
+      widget.onDocumentUpdated(confirmed);
+      _showSnack('Bon confirmé.');
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
+      _showSnack(formatFriendlyError(err));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _busyMessage = null;
+        });
+      }
     }
   }
 
-  void _openFullscreenImage() {
+  void _openFullImage() {
     if (_imageBytes == null) return;
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog.fullscreen(
-        child: Scaffold(
-          backgroundColor: Colors.black,
-          appBar: AppBar(
-            backgroundColor: Colors.black,
-            title: Text(widget.document?.documentNumber ?? 'Photo du Bon'),
-            leading: IconButton(
-              icon: const Icon(Icons.close),
-              onPressed: () => Navigator.pop(ctx),
+        backgroundColor: Colors.black,
+        child: Stack(
+          children: [
+            Center(
+              child: InteractiveViewer(
+                minScale: 0.7,
+                maxScale: 5.0,
+                child: Image.memory(_imageBytes!),
+              ),
             ),
-          ),
-          body: InteractiveViewer(
-            minScale: 0.8,
-            maxScale: 5.0,
-            child: Center(
-              child: Image.memory(_imageBytes!, fit: BoxFit.contain),
+            Positioned(
+              top: 16,
+              right: 16,
+              child: IconButton.filled(
+                style: IconButton.styleFrom(backgroundColor: Colors.white24),
+                onPressed: () => Navigator.of(ctx).pop(),
+                icon: const Icon(Icons.close, color: Colors.white),
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -413,494 +473,784 @@ class _VerificationScreenState extends State<VerificationScreen> {
     if (doc == null) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               const Icon(
                 Icons.fact_check_outlined,
-                size: 56,
-                color: Color(0xFF94A3B8),
+                size: 52,
+                color: StockFlowTheme.slateMuted,
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               const Text(
-                'Capturez un Bon de sortie pour vérifier les lignes extraites.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              if (widget.onGoToCapture != null) ...[
-                const SizedBox(height: 14),
-                FilledButton.icon(
-                  onPressed: widget.onGoToCapture,
-                  icon: const Icon(Icons.camera_alt_outlined),
-                  label: const Text('Aller au Scanner'),
+                'Aucun Bon sélectionné',
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: StockFlowTheme.ink,
                 ),
-              ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Scannez un Bon ou ouvrez-en un depuis Mes Bons.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: StockFlowTheme.slateMuted),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: widget.onBackToCapture,
+                    icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                    label: const Text('Scanner'),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton(
+                    onPressed: widget.onGoToDocuments,
+                    child: const Text('Mes Bons'),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
       );
     }
 
-    final reviewRemaining = doc.lines.where((l) => l.needsReview).length;
-    final safeSectionValue =
+    final validSectionValue =
         _sections.any((s) => s.id == doc.sectionId) ? doc.sectionId : null;
-    final hasAnyImage =
-        doc.hasOriginalImage || doc.hasPreprocessedImage || _imageBytes != null;
+    final canReprocess = _isEditable && doc.status != 'verified';
+    final canDelete = const {
+      'draft',
+      'needs_correction',
+      'failed',
+      'rejected',
+    }.contains(doc.status);
 
-    return Column(
-      children: [
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.all(14),
-            children: [
-              if (hasAnyImage)
+    return Scaffold(
+      backgroundColor: StockFlowTheme.slateBg,
+      body: Column(
+        children: [
+          if (_busy)
+            const LinearProgressIndicator(
+              minHeight: 2.5,
+              color: StockFlowTheme.emerald,
+            ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              children: [
+                if (doc.latestReturnComment != null &&
+                    doc.latestReturnComment!.isNotEmpty) ...[
+                  _InfoStrip(
+                    color: StockFlowTheme.amber,
+                    bg: StockFlowTheme.amberSoft,
+                    icon: Icons.assignment_return_outlined,
+                    title: 'Renvoyé par le Chef',
+                    body: doc.latestReturnComment!,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (doc.duplicateWarnings.isNotEmpty) ...[
+                  _InfoStrip(
+                    color: StockFlowTheme.rose,
+                    bg: StockFlowTheme.roseSoft,
+                    icon: Icons.warning_amber_rounded,
+                    title: 'Image possiblement en double',
+                    body: doc.duplicateDetails.isNotEmpty
+                        ? 'Similaire à ${doc.duplicateDetails.first.existingDocumentNumber}'
+                        : doc.duplicateWarnings.first,
+                    actionLabel: canDelete ? 'Supprimer' : null,
+                    onAction: canDelete ? _deleteCurrentBon : null,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                _PhotoViewerCard(
+                  imageBytes: _imageBytes,
+                  loading: _loadingImage,
+                  hasImage:
+                      doc.hasOriginalImage || doc.hasPreprocessedImage || _imageBytes != null,
+                  hasPreprocessed: doc.hasPreprocessedImage,
+                  imageKind: _imageKind,
+                  busy: _busy,
+                  canRotate: canReprocess,
+                  onTapZoom: _openFullImage,
+                  onRotate90: () => _reprocessOcr(rotateDeg: 90),
+                  onToggleKind: () {
+                    setState(() {
+                      _imageKind =
+                          _imageKind == 'original' ? 'preprocessed' : 'original';
+                    });
+                    _loadDocumentImage();
+                  },
+                ),
+                const SizedBox(height: 12),
                 Card(
-                  child: Column(
-                    children: [
-                      ListTile(
-                        dense: true,
-                        leading: const Icon(Icons.image_outlined),
-                        title: const Text(
-                          'Photo du Bon papier',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        trailing: Wrap(
-                          spacing: 4,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
                           children: [
-                            if (doc.hasPreprocessedImage)
-                              ChoiceChip(
-                                label: const Text('Nettoyée'),
-                                selected: _imageKind == 'preprocessed',
-                                onSelected: (sel) {
-                                  if (!sel) return;
-                                  setState(() => _imageKind = 'preprocessed');
-                                  _loadDocumentImage();
-                                },
+                            Expanded(
+                              child: Text(
+                                doc.documentNumber,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: StockFlowTheme.ink,
+                                ),
                               ),
-                            if (doc.hasOriginalImage)
-                              ChoiceChip(
-                                label: const Text('Originale'),
-                                selected: _imageKind == 'original',
-                                onSelected: (sel) {
-                                  if (!sel) return;
-                                  setState(() => _imageKind = 'original');
-                                  _loadDocumentImage();
-                                },
-                              ),
-                            IconButton(
-                              tooltip: 'Plein écran',
-                              icon: const Icon(Icons.fullscreen),
-                              onPressed:
-                                  _imageBytes != null ? _openFullscreenImage : null,
                             ),
-                            IconButton(
-                              tooltip: _showImage ? 'Masquer' : 'Afficher',
-                              icon: Icon(
-                                _showImage
-                                    ? Icons.expand_less
-                                    : Icons.expand_more,
+                            StockFlowStatusBadge(status: doc.status),
+                            if (canReprocess || canDelete)
+                              PopupMenuButton<String>(
+                                enabled: !_busy,
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(
+                                  Icons.more_vert,
+                                  size: 20,
+                                  color: StockFlowTheme.slateMuted,
+                                ),
+                                onSelected: (val) {
+                                  if (val == 'reprocess') {
+                                    _reprocessOcr();
+                                  } else if (val == 'delete') {
+                                    _deleteCurrentBon();
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  if (canReprocess)
+                                    const PopupMenuItem(
+                                      value: 'reprocess',
+                                      child: Text('Relancer la lecture OCR'),
+                                    ),
+                                  if (canDelete)
+                                    const PopupMenuItem(
+                                      value: 'delete',
+                                      child: Text(
+                                        'Supprimer ce Bon',
+                                        style: TextStyle(color: StockFlowTheme.rose),
+                                      ),
+                                    ),
+                                ],
                               ),
-                              onPressed: () =>
-                                  setState(() => _showImage = !_showImage),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<int>(
+                          initialValue: validSectionValue,
+                          isExpanded: true,
+                          decoration: InputDecoration(
+                            labelText: 'Section / Département *',
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide(
+                                color: validSectionValue == null
+                                    ? StockFlowTheme.amber
+                                    : StockFlowTheme.slateBorder,
+                              ),
+                            ),
+                          ),
+                          items: _sections
+                              .map((s) => DropdownMenuItem<int>(
+                                    value: s.id,
+                                    child: Text('${s.code} · ${s.name}'),
+                                  ))
+                              .toList(),
+                          onChanged: (!_isEditable || _busy)
+                              ? null
+                              : (val) {
+                                  if (val != null) _updateHeader(sectionId: val);
+                                },
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _paperBonCtrl,
+                                enabled: _isEditable && !_busy,
+                                onChanged: (_) => setState(() => _paperBonDirty = true),
+                                onSubmitted: (val) => _updateHeader(
+                                  paperBonNumber: val.trim(),
+                                  feedback: 'N° papier enregistré.',
+                                ),
+                                decoration: InputDecoration(
+                                  labelText: 'N° Bon papier',
+                                  hintText: 'Ex: 1452',
+                                  suffixIcon: _isEditable && _paperBonDirty
+                                      ? IconButton(
+                                          icon: const Icon(
+                                            Icons.check,
+                                            size: 18,
+                                            color: StockFlowTheme.emerald,
+                                          ),
+                                          onPressed: _busy
+                                              ? null
+                                              : () => _updateHeader(
+                                                    paperBonNumber:
+                                                        _paperBonCtrl.text.trim(),
+                                                    feedback: 'N° papier enregistré.',
+                                                  ),
+                                        )
+                                      : null,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: InkWell(
+                                onTap: (!_isEditable || _busy) ? null : _pickBonDate,
+                                borderRadius: BorderRadius.circular(12),
+                                child: InputDecorator(
+                                  decoration: const InputDecoration(
+                                    labelText: 'Date du Bon',
+                                    suffixIcon: Icon(
+                                      Icons.calendar_today_outlined,
+                                      size: 17,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    doc.bonDate ?? 'Choisir',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      color: doc.bonDate != null
+                                          ? StockFlowTheme.ink
+                                          : StockFlowTheme.slateMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ),
                           ],
                         ),
-                      ),
-                      if (_showImage)
-                        SizedBox(
-                          height: 190,
-                          width: double.infinity,
-                          child: _loadingImage
-                              ? const Center(child: CircularProgressIndicator())
-                              : _imageBytes != null
-                                  ? InteractiveViewer(
-                                      minScale: 1.0,
-                                      maxScale: 4.0,
-                                      child: Image.memory(
-                                        _imageBytes!,
-                                        fit: BoxFit.contain,
-                                      ),
-                                    )
-                                  : const Center(
-                                      child: Text('Aperçu indisponible'),
-                                    ),
-                        ),
-                    ],
-                  ),
-                ),
-
-              if (doc.latestReturnComment != null)
-                Container(
-                  margin: const EdgeInsets.symmetric(vertical: 5),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFFEF2F2),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFFCA5A5)),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(Icons.feedback_outlined,
-                          color: Color(0xFFB91C1C)),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Motif du Chef : ${doc.latestReturnComment}',
-                          style: const TextStyle(
-                            color: Color(0xFF991B1B),
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-              if (doc.duplicateWarnings.isNotEmpty)
-                Container(
-                  margin: const EdgeInsets.symmetric(vertical: 5),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFFEF3C7),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFFCD34D)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      ...doc.duplicateWarnings.map(
-                        (w) => Text(
-                          'Alerte doublon : $w',
-                          style: const TextStyle(
-                            color: Color(0xFF92400E),
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                      if (doc.isEditable) ...[
                         const SizedBox(height: 6),
-                        OutlinedButton.icon(
-                          onPressed: _busy ? null : _deleteCurrentBon,
-                          icon: const Icon(Icons.delete_outline,
-                              color: Color(0xFFB91C1C)),
-                          label: const Text('Supprimer ce doublon'),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Signature présente sur le Bon',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: StockFlowTheme.ink,
+                                ),
+                              ),
+                            ),
+                            Switch.adaptive(
+                              value: doc.hasSignature ?? false,
+                              activeTrackColor: StockFlowTheme.emerald,
+                              onChanged: (!_isEditable || _busy)
+                                  ? null
+                                  : (val) => _updateHeader(hasSignature: val),
+                            ),
+                          ],
                         ),
                       ],
-                    ],
-                  ),
-                ),
-
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              doc.documentNumber,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleMedium
-                                  ?.copyWith(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                          StockFlowStatusBadge(status: doc.status),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      DropdownButtonFormField<int>(
-                        key: ValueKey('sec_${doc.id}_${_sections.length}'),
-                        initialValue: safeSectionValue,
-                        decoration: InputDecoration(
-                          labelText: 'Section / Département *',
-                          suffixIcon: _sections.isEmpty
-                              ? IconButton(
-                                  icon: const Icon(Icons.refresh),
-                                  onPressed: _loadSections,
-                                )
-                              : null,
-                        ),
-                        items: _sections
-                            .map(
-                              (s) => DropdownMenuItem<int>(
-                                value: s.id,
-                                child: Text('${s.code} — ${s.name}'),
-                              ),
-                            )
-                            .toList(),
-                        onChanged: (_busy || !doc.isEditable)
-                            ? null
-                            : (val) {
-                                if (val != null) _updateHeader(sectionId: val);
-                              },
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _paperBonController,
-                              enabled: !_busy && doc.isEditable,
-                              decoration: InputDecoration(
-                                labelText: 'N° Bon papier',
-                                suffixIcon: doc.isEditable
-                                    ? IconButton(
-                                        tooltip: 'Enregistrer N° papier',
-                                        icon: const Icon(Icons.check),
-                                        onPressed: _busy
-                                            ? null
-                                            : () => _updateHeader(
-                                                  paperBonNumber:
-                                                      _paperBonController.text,
-                                                ),
-                                      )
-                                    : null,
-                              ),
-                              onSubmitted: (val) =>
-                                  _updateHeader(paperBonNumber: val),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: (_busy || !doc.isEditable)
-                                  ? null
-                                  : _pickBonDate,
-                              icon: const Icon(Icons.calendar_today, size: 17),
-                              label: Text(doc.bonDate ?? 'Date Bon'),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      SwitchListTile.adaptive(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Signature présente sur le Bon'),
-                        value: doc.hasSignature ?? false,
-                        onChanged: (_busy || !doc.isEditable)
-                            ? null
-                            : (val) => _updateHeader(hasSignature: val),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-
-              if (_error != null)
-                Container(
-                  margin: const EdgeInsets.symmetric(vertical: 6),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFFEF2F2),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: const Color(0xFFFCA5A5)),
-                  ),
-                  child: Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
-
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
+                const SizedBox(height: 16),
+                Row(
                   children: [
-                    Expanded(
-                      child: Text(
-                        'Articles (${doc.lines.length})'
-                        '${reviewRemaining > 0 ? " • $reviewRemaining à vérifier" : ""}',
-                        style: const TextStyle(fontWeight: FontWeight.w700),
+                    Text(
+                      'Articles (${doc.lines.length})',
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: StockFlowTheme.ink,
                       ),
                     ),
-                    if (doc.isEditable && doc.status != 'verified')
-                      TextButton.icon(
-                        onPressed: _busy ? null : _reprocessOcr,
-                        icon: const Icon(Icons.refresh, size: 18),
-                        label: const Text('Relancer OCR'),
-                      ),
-                    if (doc.isEditable)
+                    const Spacer(),
+                    if (_isEditable)
                       TextButton.icon(
                         onPressed: _busy ? null : () => _openLineEditor(),
-                        icon: const Icon(Icons.add_circle_outline, size: 18),
+                        icon: const Icon(Icons.add, size: 18),
                         label: const Text('Ajouter'),
                       ),
                   ],
                 ),
-              ),
-
-              if (doc.lines.isEmpty)
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(18),
-                    child: Column(
-                      children: [
-                        const Text(
-                          'Aucune ligne détectée automatiquement.',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 8),
-                        if (doc.isEditable)
-                          FilledButton.icon(
-                            onPressed: _busy ? null : () => _openLineEditor(),
-                            icon: const Icon(Icons.add),
-                            label: const Text('Ajouter un article manuellement'),
+                const SizedBox(height: 6),
+                if (doc.lines.isEmpty)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        children: [
+                          const Text(
+                            'Aucun article détecté',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: StockFlowTheme.ink,
+                            ),
                           ),
-                      ],
-                    ),
-                  ),
-                ),
-
-              ...doc.lines.map(
-                (line) => Card(
-                  color: line.needsReview
-                      ? const Color(0xFFFFFBEB)
-                      : const Color(0xFFF0FDF4),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    side: BorderSide(
-                      color: line.needsReview
-                          ? const Color(0xFFF59E0B)
-                          : const Color(0xFF86EFAC),
-                      width: 1.4,
-                    ),
-                  ),
-                  child: ListTile(
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    onTap: (_busy || !doc.isEditable)
-                        ? null
-                        : () => _openLineEditor(existingLine: line),
-                    leading: CircleAvatar(
-                      backgroundColor: line.needsReview
-                          ? const Color(0xFFFEF3C7)
-                          : const Color(0xFFDCFCE7),
-                      child: Text(
-                        '#${line.lineIndex}',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: line.needsReview
-                              ? const Color(0xFFB45309)
-                              : const Color(0xFF15803D),
-                        ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Ajoutez les articles manuellement ou relancez l\'OCR.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: StockFlowTheme.slateMuted,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          if (_isEditable)
+                            FilledButton.icon(
+                              onPressed: _busy ? null : () => _openLineEditor(),
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('Ajouter un article'),
+                            ),
+                        ],
                       ),
                     ),
-                    title: Text(
-                      line.enteredArticleCode ??
-                          line.rawOcrCode ??
-                          'Article inconnu',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontFamily: 'monospace',
-                        fontSize: 16,
-                      ),
-                    ),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const SizedBox(height: 2),
-                        Text(
-                          'Qté servie: ${line.quantity ?? "?"} ${line.unit ?? ""}'
-                          '${line.quantityRequested != null ? " (Demandée: ${line.quantityRequested})" : ""}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        if (line.lotNumber != null &&
-                            line.lotNumber!.isNotEmpty)
-                          Text(
-                            'Lot: ${line.lotNumber}',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        Text(
-                          'OCR: ${line.rawOcrCode ?? "—"} • ${line.rawOcrDesignation ?? ""}'
-                          '${line.ocrConfidence != null ? " (${(line.ocrConfidence! * 100).round()}%)" : ""}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF64748B),
-                          ),
-                        ),
-                      ],
-                    ),
-                    trailing: doc.isEditable
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                line.needsReview
-                                    ? Icons.warning_amber_rounded
-                                    : Icons.edit_outlined,
-                                color: line.needsReview
-                                    ? const Color(0xFFD97706)
-                                    : const Color(0xFF475569),
-                              ),
-                              IconButton(
-                                tooltip: 'Supprimer ligne',
-                                icon: const Icon(Icons.delete_outline,
-                                    color: Color(0xFFDC2626)),
-                                onPressed:
-                                    _busy ? null : () => _deleteLine(line),
-                              ),
-                            ],
-                          )
-                        : null,
+                  )
+                else
+                  ...doc.lines.map((line) => _ArticleLineTile(
+                        line: line,
+                        editable: _isEditable && !_busy,
+                        onTap: () => _openLineEditor(existingLine: line),
+                        onDelete: () => _deleteLine(line),
+                      )),
+              ],
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: _BottomBar(
+        doc: doc,
+        activeBatch: widget.activeBatch,
+        busy: _busy,
+        busyMessage: _busyMessage,
+        isEditable: _isEditable,
+        onConfirm: _confirmDocument,
+        onOpenBatchTab: widget.onOpenBatchTab,
+      ),
+    );
+  }
+}
+
+class _InfoStrip extends StatelessWidget {
+  const _InfoStrip({
+    required this.color,
+    required this.bg,
+    required this.icon,
+    required this.title,
+    required this.body,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final Color color;
+  final Color bg;
+  final IconData icon;
+  final String title;
+  final String body;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, color: color, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: color,
                   ),
                 ),
+                Text(
+                  body,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: StockFlowTheme.ink,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (actionLabel != null && onAction != null)
+            TextButton(
+              onPressed: onAction,
+              child: Text(actionLabel!, style: TextStyle(color: color)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PhotoViewerCard extends StatelessWidget {
+  const _PhotoViewerCard({
+    required this.imageBytes,
+    required this.loading,
+    required this.hasImage,
+    required this.hasPreprocessed,
+    required this.imageKind,
+    required this.busy,
+    required this.canRotate,
+    required this.onTapZoom,
+    required this.onRotate90,
+    required this.onToggleKind,
+  });
+
+  final Uint8List? imageBytes;
+  final bool loading;
+  final bool hasImage;
+  final bool hasPreprocessed;
+  final String imageKind;
+  final bool busy;
+  final bool canRotate;
+  final VoidCallback onTapZoom;
+  final VoidCallback onRotate90;
+  final VoidCallback onToggleKind;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!hasImage) return const SizedBox.shrink();
+    return Container(
+      height: 190,
+      decoration: BoxDecoration(
+        color: const Color(0xFFF1F5F9),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: StockFlowTheme.slateBorder),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (imageBytes != null)
+            GestureDetector(
+              onTap: onTapZoom,
+              child: Image.memory(imageBytes!, fit: BoxFit.contain),
+            )
+          else if (loading)
+            const Center(
+              child: CircularProgressIndicator(
+                strokeWidth: 2.2,
+                color: StockFlowTheme.emerald,
               ),
-              if (doc.isEditable && doc.status != 'verified') ...[
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: _busy ? null : _deleteCurrentBon,
-                  icon: const Icon(Icons.delete_outline, color: Color(0xFFDC2626)),
-                  label: const Text('Supprimer ce Bon'),
+            )
+          else
+            const Center(
+              child: Text(
+                'Aperçu indisponible',
+                style: TextStyle(color: StockFlowTheme.slateMuted, fontSize: 12.5),
+              ),
+            ),
+          Positioned(
+            bottom: 8,
+            right: 8,
+            child: Row(
+              children: [
+                if (canRotate)
+                  _PhotoPillButton(
+                    icon: Icons.rotate_right,
+                    label: 'Pivoter 90°',
+                    onTap: busy ? null : onRotate90,
+                  ),
+                if (hasPreprocessed) ...[
+                  const SizedBox(width: 6),
+                  _PhotoPillButton(
+                    icon: Icons.auto_fix_high_outlined,
+                    label: imageKind == 'original' ? 'Nettoyé' : 'Original',
+                    onTap: busy ? null : onToggleKind,
+                  ),
+                ],
+                if (imageBytes != null) ...[
+                  const SizedBox(width: 6),
+                  _PhotoPillButton(
+                    icon: Icons.zoom_in,
+                    onTap: onTapZoom,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PhotoPillButton extends StatelessWidget {
+  const _PhotoPillButton({
+    required this.icon,
+    this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String? label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: StockFlowTheme.ink.withValues(alpha: 0.78),
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: label != null ? 10 : 8,
+            vertical: 6,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: Colors.white),
+              if (label != null) ...[
+                const SizedBox(width: 4),
+                Text(
+                  label!,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ],
             ],
           ),
         ),
+      ),
+    );
+  }
+}
 
-        if (doc.isEditable)
-          SafeArea(
-            top: false,
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+class _ArticleLineTile extends StatelessWidget {
+  const _ArticleLineTile({
+    required this.line,
+    required this.editable,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final DocumentLineModel line;
+  final bool editable;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final parsedQty =
+        double.tryParse((line.quantity ?? '').replaceAll(',', '.'));
+    final needsAttention = line.needsReview ||
+        line.enteredArticleCode == null ||
+        line.enteredArticleCode!.isEmpty ||
+        parsedQty == null ||
+        parsedQty <= 0;
+    final accent =
+        needsAttention ? StockFlowTheme.amber : StockFlowTheme.emerald;
+    final qtyText =
+        line.quantity != null ? '${line.quantity} ${line.unit ?? 'PCS'}' : '?';
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: StockFlowTheme.slateSurface,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: editable ? onTap : null,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: needsAttention
+                    ? StockFlowTheme.amber.withValues(alpha: 0.5)
+                    : StockFlowTheme.slateBorder,
               ),
-              child: FilledButton.icon(
-                key: const Key('confirm_bon_button'),
-                onPressed: _busy ? null : _confirmDocument,
-                icon: _busy
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.check_circle_outline),
-                label: Text(
-                  widget.activeBatch != null &&
-                          widget.activeBatch!.status == 'open'
-                      ? 'Confirmer & ajouter au lot ${widget.activeBatch!.batchCode}'
-                      : 'Confirmer ce Bon',
-                ),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size.fromHeight(54),
-                ),
+            ),
+            child: IntrinsicHeight(
+              child: Row(
+                children: [
+                  Container(
+                    width: 4,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      borderRadius: const BorderRadius.horizontal(
+                        left: Radius.circular(11),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            line.enteredArticleCode?.isNotEmpty == true
+                                ? line.enteredArticleCode!
+                                : (line.rawOcrDesignation?.isNotEmpty == true
+                                    ? line.rawOcrDesignation!
+                                    : 'Article à associer'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: StockFlowTheme.ink,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 2,
+                            children: [
+                              if (line.rawOcrDesignation?.isNotEmpty == true &&
+                                  line.enteredArticleCode?.isNotEmpty == true)
+                                Text(
+                                  line.rawOcrDesignation!,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: StockFlowTheme.slateMuted,
+                                  ),
+                                ),
+                              Text(
+                                'Qté : $qtyText',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: StockFlowTheme.ink,
+                                ),
+                              ),
+                              if (line.quantityRequested != null)
+                                Text(
+                                  'Dem : ${line.quantityRequested}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: StockFlowTheme.slateMuted,
+                                  ),
+                                ),
+                              if (line.lotNumber != null &&
+                                  line.lotNumber!.isNotEmpty)
+                                Text(
+                                  'Lot ${line.lotNumber}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: StockFlowTheme.slateMuted,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (needsAttention &&
+                              (line.rawOcrDesignation ?? line.rawOcrCode) != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 3),
+                              child: Text(
+                                'OCR : ${line.rawOcrCode ?? ''} ${line.rawOcrDesignation ?? ''}'
+                                    .trim(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: StockFlowTheme.amber,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (editable)
+                    IconButton(
+                      icon: const Icon(
+                        Icons.close,
+                        size: 18,
+                        color: StockFlowTheme.slateMuted,
+                      ),
+                      onPressed: onDelete,
+                    ),
+                ],
               ),
             ),
           ),
-      ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomBar extends StatelessWidget {
+  const _BottomBar({
+    required this.doc,
+    required this.activeBatch,
+    required this.busy,
+    required this.busyMessage,
+    required this.isEditable,
+    required this.onConfirm,
+    required this.onOpenBatchTab,
+  });
+
+  final DocumentDetailModel doc;
+  final BatchSummaryModel? activeBatch;
+  final bool busy;
+  final String? busyMessage;
+  final bool isEditable;
+  final VoidCallback onConfirm;
+  final VoidCallback? onOpenBatchTab;
+
+  @override
+  Widget build(BuildContext context) {
+    final batch = activeBatch;
+    final canAutoAttach = batch != null && batch.status == 'open';
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+      decoration: const BoxDecoration(
+        color: StockFlowTheme.slateSurface,
+        border: Border(top: BorderSide(color: StockFlowTheme.slateBorder)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          width: double.infinity,
+          child: isEditable
+              ? FilledButton(
+                  onPressed: busy ? null : onConfirm,
+                  child: Text(
+                    busy
+                        ? (busyMessage ?? 'Traitement…')
+                        : doc.status == 'verified'
+                            ? (canAutoAttach
+                                ? 'Ajouter au lot ${batch.batchCode}'
+                                : 'Bon vérifié')
+                            : (canAutoAttach
+                                ? 'Confirmer & ajouter au lot'
+                                : 'Confirmer le Bon'),
+                  ),
+                )
+              : OutlinedButton(
+                  onPressed: onOpenBatchTab,
+                  child: const Text('Voir le lot'),
+                ),
+        ),
+      ),
     );
   }
 }
@@ -908,15 +1258,15 @@ class _VerificationScreenState extends State<VerificationScreen> {
 class _LineEditorSheet extends StatefulWidget {
   const _LineEditorSheet({
     required this.apiClient,
+    required this.documentId,
     required this.existingLine,
-    required this.initialSuggestions,
-    required this.normalizeDecimal,
+    required this.onSaved,
   });
 
   final StockFlowApiClient apiClient;
+  final String documentId;
   final DocumentLineModel? existingLine;
-  final List<ArticleModel> initialSuggestions;
-  final String Function(String raw) normalizeDecimal;
+  final void Function(DocumentDetailModel updated) onSaved;
 
   @override
   State<_LineEditorSheet> createState() => _LineEditorSheetState();
@@ -924,61 +1274,142 @@ class _LineEditorSheet extends StatefulWidget {
 
 class _LineEditorSheetState extends State<_LineEditorSheet> {
   final _searchCtrl = TextEditingController();
-  late final TextEditingController _codeCtrl;
-  late final TextEditingController _qtyCtrl;
-  late final TextEditingController _unitCtrl;
-  late final TextEditingController _lotCtrl;
+  final _qtyCtrl = TextEditingController();
+  final _qtyReqCtrl = TextEditingController();
+  final _lotCtrl = TextEditingController();
+  final _unitCtrl = TextEditingController();
 
-  Timer? _debounce;
-  late List<ArticleModel> _suggestions;
+  List<ArticleModel> _suggestions = const [];
+  ArticleModel? _selectedArticle;
   bool _searching = false;
-  String? _localValidation;
+  bool _saving = false;
+  String? _error;
+  Timer? _debounce;
 
   @override
   void initState() {
     super.initState();
-    final line = widget.existingLine;
-    _codeCtrl = TextEditingController(
-      text: line?.enteredArticleCode ?? line?.rawOcrCode ?? '',
-    );
-    _qtyCtrl = TextEditingController(
-      text: line?.quantity ?? line?.rawOcrQty ?? '1',
-    );
-    _unitCtrl = TextEditingController(text: line?.unit ?? '');
-    _lotCtrl = TextEditingController(text: line?.lotNumber ?? '');
-    _suggestions = widget.initialSuggestions;
+    final existing = widget.existingLine;
+    if (existing != null) {
+      if (existing.enteredArticleCode != null &&
+          existing.enteredArticleCode!.isNotEmpty) {
+        _selectedArticle = ArticleModel(
+          id: existing.id,
+          code: existing.enteredArticleCode!,
+          designation: existing.rawOcrDesignation ?? existing.enteredArticleCode!,
+          unit: existing.unit ?? 'PCS',
+        );
+      }
+      _searchCtrl.text =
+          existing.enteredArticleCode ?? existing.rawOcrDesignation ?? '';
+      _qtyCtrl.text =
+          existing.quantity != null ? existing.quantity.toString() : '';
+      _qtyReqCtrl.text = existing.quantityRequested != null
+          ? existing.quantityRequested.toString()
+          : '';
+      _lotCtrl.text = existing.lotNumber ?? '';
+      _unitCtrl.text = existing.unit ?? 'PCS';
+    } else {
+      _unitCtrl.text = 'PCS';
+    }
+    _runSearch(_searchCtrl.text);
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
     _searchCtrl.dispose();
-    _codeCtrl.dispose();
     _qtyCtrl.dispose();
-    _unitCtrl.dispose();
+    _qtyReqCtrl.dispose();
     _lotCtrl.dispose();
+    _unitCtrl.dispose();
     super.dispose();
   }
 
-  void _adjustQty(double delta) {
-    final cur = double.tryParse(widget.normalizeDecimal(_qtyCtrl.text)) ?? 0.0;
-    final next = (cur + delta).clamp(0.5, 999999.0);
-    final formatted = next == next.roundToDouble()
-        ? next.toInt().toString()
-        : next.toStringAsFixed(2);
-    setState(() => _qtyCtrl.text = formatted);
+  Future<void> _runSearch(String query) async {
+    setState(() => _searching = true);
+    try {
+      final results = await widget.apiClient.searchArticles(query.trim());
+      if (!mounted) return;
+      setState(() => _suggestions = results);
+    } catch (_) {
+      // Keep previous suggestions if offline/timeout during typing.
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  void _onSearchChanged(String val) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 260), () => _runSearch(val));
+  }
+
+  Future<void> _save() async {
+    final code = _selectedArticle?.code ?? '';
+    if (code.isEmpty) {
+      setState(() => _error = 'Choisissez un article dans la liste ci-dessous.');
+      return;
+    }
+    final normalizedQty = _qtyCtrl.text.trim().replaceAll(',', '.');
+    final qty = double.tryParse(normalizedQty);
+    if (qty == null || qty <= 0) {
+      setState(() => _error = 'Quantité servie invalide (> 0).');
+      return;
+    }
+    final qtyReqText = _qtyReqCtrl.text.trim().replaceAll(',', '.');
+    if (qtyReqText.isNotEmpty) {
+      final parsedReq = double.tryParse(qtyReqText);
+      if (parsedReq == null || parsedReq < 0) {
+        setState(() => _error = 'Quantité demandée invalide.');
+        return;
+      }
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final existing = widget.existingLine;
+      final unit =
+          _unitCtrl.text.trim().isEmpty ? 'PCS' : _unitCtrl.text.trim();
+      final lot = _lotCtrl.text.trim();
+      final qtyStr = normalizedQty;
+      final qtyReqStr = qtyReqText.isEmpty ? null : qtyReqText;
+      final updated = existing != null
+          ? await widget.apiClient.correctLine(
+              documentId: widget.documentId,
+              lineId: existing.id,
+              articleCode: code,
+              quantity: qtyStr,
+              quantityRequested: qtyReqStr,
+              lotNumber: lot.isEmpty ? null : lot,
+              unit: unit,
+            )
+          : await widget.apiClient.addLine(
+              documentId: widget.documentId,
+              articleCode: code,
+              quantity: qtyStr,
+              quantityRequested: qtyReqStr,
+              lotNumber: lot.isEmpty ? null : lot,
+              unit: unit,
+            );
+      if (!mounted) return;
+      widget.onSaved(updated);
+      Navigator.of(context).pop(true);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = formatFriendlyError(err));
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final existingLine = widget.existingLine;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
     return Padding(
-      padding: EdgeInsets.only(
-        left: 16,
-        right: 16,
-        top: 16,
-        bottom: MediaQuery.of(context).viewInsets.bottom + 16,
-      ),
+      padding: EdgeInsets.fromLTRB(16, 14, 16, bottomInset + 16),
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -986,44 +1417,31 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
           children: [
             Row(
               children: [
-                Expanded(
-                  child: Text(
-                    existingLine != null
-                        ? 'Modifier ligne #${existingLine.lineIndex}'
-                        : 'Ajouter un article',
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
+                Text(
+                  widget.existingLine == null
+                      ? 'Ajouter un article'
+                      : 'Modifier l\'article',
+                  style: const TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w700,
+                    color: StockFlowTheme.ink,
                   ),
                 ),
+                const Spacer(),
                 IconButton(
-                  icon: const Icon(Icons.close),
-                  onPressed: () => Navigator.pop(context),
+                  onPressed: () => Navigator.of(context).pop(false),
+                  icon: const Icon(Icons.close, size: 20),
                 ),
               ],
             ),
-            if (existingLine != null) ...[
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF8FAFC),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: Text(
-                  'OCR brut : ${existingLine.rawOcrCode ?? "—"} | ${existingLine.rawOcrDesignation ?? "—"} | Qté: ${existingLine.rawOcrQty ?? "—"}'
-                  '${existingLine.quantityRequested != null ? " (Demandée: ${existingLine.quantityRequested})" : ""}',
-                  style: const TextStyle(fontSize: 12, color: Color(0xFF475569)),
-                ),
-              ),
-              const SizedBox(height: 10),
-            ],
+            const SizedBox(height: 8),
             TextField(
               controller: _searchCtrl,
+              onChanged: _onSearchChanged,
               decoration: InputDecoration(
-                labelText: 'Rechercher dans le catalogue',
-                hintText: 'Code ou désignation...',
-                prefixIcon: const Icon(Icons.search),
+                labelText: 'Rechercher un article',
+                hintText: 'Code Sage ou nom…',
+                prefixIcon: const Icon(Icons.search, size: 20),
                 suffixIcon: _searching
                     ? const Padding(
                         padding: EdgeInsets.all(12),
@@ -1035,78 +1453,98 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
                       )
                     : null,
               ),
-              onChanged: (q) {
-                _debounce?.cancel();
-                _debounce = Timer(const Duration(milliseconds: 280), () async {
-                  if (!mounted) return;
-                  setState(() => _searching = true);
-                  try {
-                    final hits = await widget.apiClient.searchArticles(q);
-                    if (mounted) setState(() => _suggestions = hits);
-                  } catch (_) {
-                  } finally {
-                    if (mounted) setState(() => _searching = false);
-                  }
-                });
-              },
             ),
-            const SizedBox(height: 10),
-            if (_suggestions.isNotEmpty) ...[
-              const Text(
-                'Suggestions catalogue :',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: _suggestions
-                    .map(
-                      (a) => ActionChip(
-                        label: Text(
-                          '${a.code} — ${a.designation} (${a.unit})',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _codeCtrl.text = a.code;
-                            _unitCtrl.text = a.unit;
-                            _localValidation = null;
-                          });
-                        },
-                      ),
-                    )
-                    .toList(),
-              ),
-              const SizedBox(height: 12),
-            ],
-            TextField(
-              controller: _codeCtrl,
-              textCapitalization: TextCapitalization.characters,
-              decoration: const InputDecoration(labelText: 'Code article *'),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                IconButton.outlined(
-                  onPressed: () => _adjustQty(-1),
-                  icon: const Icon(Icons.remove),
+            const SizedBox(height: 8),
+            if (_suggestions.isNotEmpty)
+              Container(
+                constraints: const BoxConstraints(maxHeight: 150),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: StockFlowTheme.slateBorder),
                 ),
-                const SizedBox(width: 8),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: _suggestions.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final art = _suggestions[idx];
+                    final selected = _selectedArticle?.code == art.code;
+                    return ListTile(
+                      dense: true,
+                      selected: selected,
+                      selectedTileColor: StockFlowTheme.emeraldSoft,
+                      onTap: () {
+                        setState(() {
+                          _selectedArticle = art;
+                          _unitCtrl.text = art.unit;
+                          _searchCtrl.text = art.designation;
+                        });
+                      },
+                      title: Text(
+                        art.designation,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      trailing: Text(
+                        '${art.code} · ${art.unit}',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: StockFlowTheme.slateMuted,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            if (_selectedArticle != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: StockFlowTheme.emeraldSoft,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  'Sélectionné : ${_selectedArticle!.code} — ${_selectedArticle!.designation}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: StockFlowTheme.emerald,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: [
                 Expanded(
                   child: TextField(
                     controller: _qtyCtrl,
                     keyboardType:
                         const TextInputType.numberWithOptions(decimal: true),
-                    decoration:
-                        const InputDecoration(labelText: 'Quantité servie *'),
+                    decoration: const InputDecoration(
+                      labelText: 'Qté servie *',
+                      hintText: 'Ex: 10',
+                    ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                IconButton.outlined(
-                  onPressed: () => _adjustQty(1),
-                  icon: const Icon(Icons.add),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _qtyReqCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Qté demandée',
+                      hintText: 'Optionnel',
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1114,59 +1552,39 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
             Row(
               children: [
                 Expanded(
+                  flex: 2,
                   child: TextField(
-                    controller: _unitCtrl,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(labelText: 'Unité'),
+                    controller: _lotCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'N° de Lot',
+                      hintText: 'Optionnel',
+                    ),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
-                    controller: _lotCtrl,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(labelText: 'N° de lot'),
+                    controller: _unitCtrl,
+                    decoration: const InputDecoration(labelText: 'Unité'),
                   ),
                 ),
               ],
             ),
-            if (_localValidation != null) ...[
-              const SizedBox(height: 8),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
               Text(
-                _localValidation!,
+                _error!,
                 style: const TextStyle(
-                  color: Color(0xFFB91C1C),
+                  color: StockFlowTheme.rose,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w600,
                 ),
               ),
             ],
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: () {
-                final code = _codeCtrl.text.trim();
-                final normQty = widget.normalizeDecimal(_qtyCtrl.text);
-                final parsed = double.tryParse(normQty);
-                if (code.isEmpty) {
-                  setState(() =>
-                      _localValidation = 'Le code article est obligatoire.');
-                  return;
-                }
-                if (parsed == null || parsed <= 0) {
-                  setState(() =>
-                      _localValidation = 'Saisissez une quantité positive valide.');
-                  return;
-                }
-                Navigator.pop(context, (
-                  code: code,
-                  qty: normQty,
-                  unit: _unitCtrl.text.trim(),
-                  lot: _lotCtrl.text.trim(),
-                ));
-              },
-              icon: const Icon(Icons.save_outlined),
-              label: Text(
-                existingLine != null ? 'Enregistrer ligne' : 'Ajouter au Bon',
-              ),
+            const SizedBox(height: 14),
+            FilledButton(
+              onPressed: _saving ? null : _save,
+              child: Text(_saving ? 'Enregistrement…' : 'Enregistrer'),
             ),
           ],
         ),

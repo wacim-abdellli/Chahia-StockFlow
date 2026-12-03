@@ -8,26 +8,35 @@ class DocumentsScreen extends StatefulWidget {
   const DocumentsScreen({
     super.key,
     required this.apiClient,
-    required this.onOpenDocument,
+    required this.onSelectDocument,
     this.refreshTrigger = 0,
     this.onReturnedCountChanged,
+    this.onDeletedDocumentId,
   });
 
   final StockFlowApiClient apiClient;
-  final void Function(DocumentDetailModel doc) onOpenDocument;
+  final void Function(DocumentDetailModel doc) onSelectDocument;
   final int refreshTrigger;
   final void Function(int count)? onReturnedCountChanged;
+  final void Function(String deletedId)? onDeletedDocumentId;
 
   @override
   State<DocumentsScreen> createState() => _DocumentsScreenState();
 }
 
 class _DocumentsScreenState extends State<DocumentsScreen> {
-  final _searchCtrl = TextEditingController();
-  List<DocumentSummaryModel> _docs = [];
-  String _filter = 'all';
-  bool _loading = false;
+  List<DocumentSummaryModel> _docs = const [];
+  bool _loading = true;
   String? _error;
+  String _filter = 'todo'; // 'todo' | 'verified' | 'all'
+  int? _lastReportedAttention;
+
+  static const Set<String> _deletableStatuses = {
+    'draft',
+    'needs_correction',
+    'failed',
+    'rejected',
+  };
 
   @override
   void initState() {
@@ -43,240 +52,352 @@ class _DocumentsScreenState extends State<DocumentsScreen> {
     }
   }
 
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
   Future<void> _load() async {
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      String? statusParam;
-      bool returnedOnly = false;
-      if (_filter == 'needs_correction') {
-        statusParam = 'needs_correction,failed,draft';
-      } else if (_filter == 'returned') {
-        statusParam = 'needs_correction';
-        returnedOnly = true;
-      } else if (_filter == 'verified') {
-        statusParam = 'verified';
-      } else if (_filter == 'batched') {
-        statusParam = 'batched,awaiting_manager,prepared_in_sage,registered_in_sage';
-      }
-      final items = await widget.apiClient.listDocuments(
-        statusFilter: statusParam,
-        search: _searchCtrl.text,
-        returnedOnly: returnedOnly,
-      );
+      final list = await widget.apiClient.listDocuments(limit: 100);
       if (!mounted) return;
-      setState(() => _docs = items);
-      final attentionCount = items
+      setState(() {
+        _docs = list;
+        _loading = false;
+      });
+      final attentionCount = list
           .where((d) =>
               d.status == 'needs_correction' ||
               d.status == 'failed' ||
               d.latestReturnComment != null)
           .length;
-      if (_filter == 'all') {
+      if (attentionCount != _lastReportedAttention) {
+        _lastReportedAttention = attentionCount;
         widget.onReturnedCountChanged?.call(attentionCount);
       }
     } catch (err) {
-      if (mounted) setState(() => _error = formatFriendlyError(err));
-    } finally {
-      if (mounted) setState(() => _loading = false);
+      if (!mounted) return;
+      setState(() {
+        _error = formatFriendlyError(err);
+        _loading = false;
+      });
     }
   }
 
   Future<void> _openDoc(DocumentSummaryModel summary) async {
-    setState(() => _loading = true);
     try {
       final full = await widget.apiClient.getDocument(summary.id);
       if (!mounted) return;
-      widget.onOpenDocument(full);
+      widget.onSelectDocument(full);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(formatFriendlyError(err))),
       );
-    } finally {
-      if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _deleteDoc(DocumentSummaryModel summary) async {
-    final confirm = await showDialog<bool>(
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Supprimer ce Bon ?'),
-        content: Text('Supprimer définitivement ${summary.documentNumber} ?'),
+        content: Text('Supprimer ${summary.documentNumber} ?'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Annuler'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
-            onPressed: () => Navigator.pop(ctx, true),
+            style: FilledButton.styleFrom(backgroundColor: StockFlowTheme.rose),
+            onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('Supprimer'),
           ),
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirmed != true || !mounted) return;
     try {
       await widget.apiClient.deleteDocument(summary.id);
+      if (!mounted) return;
+      widget.onDeletedDocumentId?.call(summary.id);
       await _load();
     } catch (err) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(formatFriendlyError(err))),
-        );
-      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatFriendlyError(err))),
+      );
     }
+  }
+
+  List<DocumentSummaryModel> get _filteredDocs {
+    return switch (_filter) {
+      'todo' => _docs
+          .where((d) =>
+              d.status == 'needs_correction' ||
+              d.status == 'draft' ||
+              d.status == 'failed')
+          .toList(),
+      'verified' => _docs
+          .where((d) =>
+              d.status == 'verified' ||
+              d.status == 'batched' ||
+              d.status == 'awaiting_manager')
+          .toList(),
+      _ => _docs,
+    };
   }
 
   @override
   Widget build(BuildContext context) {
+    final visibleDocs = _filteredDocs;
+
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
-          child: TextField(
-            controller: _searchCtrl,
-            decoration: InputDecoration(
-              hintText: 'Rechercher par N° Bon ou N° papier...',
-              prefixIcon: const Icon(Icons.search),
-              suffixIcon: _searchCtrl.text.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.clear),
-                      onPressed: () {
-                        _searchCtrl.clear();
-                        _load();
-                      },
-                    )
-                  : null,
-            ),
-            onSubmitted: (_) => _load(),
-          ),
-        ),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        Container(
+          color: StockFlowTheme.slateSurface,
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
           child: Row(
             children: [
-              for (final entry in const [
-                ('all', 'Tous'),
-                ('needs_correction', 'À corriger'),
-                ('returned', 'Renvoyés Chef'),
-                ('verified', 'Vérifiés'),
-                ('batched', 'En lot / Sage'),
-              ])
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: FilterChip(
-                    label: Text(entry.$2),
-                    selected: _filter == entry.$1,
-                    onSelected: (_) {
-                      setState(() => _filter = entry.$1);
-                      _load();
-                    },
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _FilterChip(
+                        label: 'À faire',
+                        selected: _filter == 'todo',
+                        onTap: () => setState(() => _filter = 'todo'),
+                      ),
+                      const SizedBox(width: 6),
+                      _FilterChip(
+                        label: 'Vérifiés',
+                        selected: _filter == 'verified',
+                        onTap: () => setState(() => _filter = 'verified'),
+                      ),
+                      const SizedBox(width: 6),
+                      _FilterChip(
+                        label: 'Tous',
+                        selected: _filter == 'all',
+                        onTap: () => setState(() => _filter = 'all'),
+                      ),
+                    ],
                   ),
                 ),
+              ),
+              IconButton(
+                onPressed: _loading ? null : _load,
+                icon: const Icon(Icons.refresh, size: 20),
+                tooltip: 'Actualiser',
+              ),
             ],
           ),
         ),
-        if (_error != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            child: Text(
-              _error!,
-              style: const TextStyle(color: Color(0xFFB91C1C), fontWeight: FontWeight.w600),
-            ),
-          ),
+        const Divider(height: 1),
         Expanded(
           child: RefreshIndicator(
             onRefresh: _load,
-            child: _loading && _docs.isEmpty
-                ? const Center(child: CircularProgressIndicator())
-                : _docs.isEmpty
+            color: StockFlowTheme.emerald,
+            child: _loading
+                ? const Center(
+                    child: CircularProgressIndicator(
+                      color: StockFlowTheme.emerald,
+                    ),
+                  )
+                : _error != null
                     ? ListView(
-                        children: const [
-                          SizedBox(height: 60),
-                          Icon(Icons.inbox_outlined, size: 48, color: Color(0xFF94A3B8)),
-                          SizedBox(height: 8),
+                        padding: const EdgeInsets.all(24),
+                        children: [
+                          Text(
+                            _error!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: StockFlowTheme.rose),
+                          ),
+                          const SizedBox(height: 12),
                           Center(
-                            child: Text(
-                              'Aucun Bon trouvé pour ce filtre.',
-                              style: TextStyle(color: Color(0xFF64748B)),
+                            child: OutlinedButton(
+                              onPressed: _load,
+                              child: const Text('Réessayer'),
                             ),
                           ),
                         ],
                       )
-                    : ListView.builder(
-                        padding: const EdgeInsets.all(14),
-                        itemCount: _docs.length,
-                        itemBuilder: (ctx, i) {
-                          final doc = _docs[i];
-                          final canDelete = doc.status == 'draft' ||
-                              doc.status == 'needs_correction' ||
-                              doc.status == 'failed' ||
-                              doc.status == 'rejected';
-                          return Card(
-                            child: ListTile(
-                              onTap: () => _openDoc(doc),
-                              title: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      doc.paperBonNumber != null
-                                          ? '${doc.documentNumber} (N° ${doc.paperBonNumber})'
-                                          : doc.documentNumber,
-                                      style: const TextStyle(fontWeight: FontWeight.w700),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  StockFlowStatusBadge(status: doc.status),
-                                ],
+                    : visibleDocs.isEmpty
+                        ? ListView(
+                            padding: const EdgeInsets.all(32),
+                            children: const [
+                              Icon(
+                                Icons.receipt_long_outlined,
+                                size: 46,
+                                color: StockFlowTheme.slateMuted,
                               ),
-                              subtitle: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '${doc.lineCount} ligne(s) • '
-                                    '${doc.needsReviewCount > 0 ? "${doc.needsReviewCount} à vérifier" : "OK"}',
-                                  ),
-                                  if (doc.latestReturnComment != null)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 4),
-                                      child: Text(
-                                        'Chef : ${doc.latestReturnComment}',
-                                        style: const TextStyle(
-                                          color: Color(0xFFB91C1C),
-                                          fontWeight: FontWeight.w600,
-                                        ),
+                              SizedBox(height: 10),
+                              Text(
+                                'Aucun Bon dans cette vue',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                  color: StockFlowTheme.ink,
+                                ),
+                              ),
+                            ],
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.all(16),
+                            itemCount: visibleDocs.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (_, idx) {
+                              final doc = visibleDocs[idx];
+                              final canDelete =
+                                  _deletableStatuses.contains(doc.status);
+                              return Material(
+                                color: StockFlowTheme.slateSurface,
+                                borderRadius: BorderRadius.circular(12),
+                                child: InkWell(
+                                  onTap: () => _openDoc(doc),
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: doc.latestReturnComment != null
+                                            ? StockFlowTheme.amber
+                                                .withValues(alpha: 0.6)
+                                            : StockFlowTheme.slateBorder,
                                       ),
                                     ),
-                                ],
-                              ),
-                              trailing: canDelete
-                                  ? IconButton(
-                                      icon: const Icon(Icons.delete_outline,
-                                          color: Color(0xFFDC2626)),
-                                      onPressed: () => _deleteDoc(doc),
-                                    )
-                                  : const Icon(Icons.chevron_right),
-                            ),
-                          );
-                        },
-                      ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      doc.paperBonNumber
+                                                                  ?.isNotEmpty ==
+                                                              true
+                                                          ? 'Bon n° ${doc.paperBonNumber}'
+                                                          : doc.documentNumber,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: const TextStyle(
+                                                        fontSize: 14.5,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color:
+                                                            StockFlowTheme.ink,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  StockFlowStatusBadge(
+                                                    status: doc.status,
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                '${doc.documentNumber} · ${doc.lineCount} article(s)',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: StockFlowTheme
+                                                      .slateMuted,
+                                                ),
+                                              ),
+                                              if (doc.latestReturnComment !=
+                                                      null &&
+                                                  doc.latestReturnComment!
+                                                      .isNotEmpty)
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                          top: 4),
+                                                  child: Text(
+                                                    'Chef : ${doc.latestReturnComment}',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color:
+                                                          StockFlowTheme.amber,
+                                                    ),
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                        if (canDelete)
+                                          IconButton(
+                                            icon: const Icon(
+                                              Icons.delete_outline,
+                                              size: 19,
+                                              color: StockFlowTheme.slateMuted,
+                                            ),
+                                            onPressed: () => _deleteDoc(doc),
+                                          )
+                                        else
+                                          const Icon(
+                                            Icons.chevron_right,
+                                            size: 20,
+                                            color: StockFlowTheme.slateMuted,
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
           ),
         ),
       ],
+    );
+  }
+}
+
+class _FilterChip extends StatelessWidget {
+  const _FilterChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      showCheckmark: false,
+      onSelected: (_) => onTap(),
+      selectedColor: StockFlowTheme.emeraldSoft,
+      backgroundColor: StockFlowTheme.slateBg,
+      side: BorderSide(
+        color: selected ? StockFlowTheme.emerald : StockFlowTheme.slateBorder,
+      ),
+      labelStyle: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: selected ? StockFlowTheme.emerald : StockFlowTheme.slateMuted,
+      ),
     );
   }
 }

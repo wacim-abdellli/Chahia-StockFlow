@@ -167,9 +167,16 @@ class StockFlowApiClient {
     required Uint8List bytes,
     required String filename,
     required String idempotencyKey,
+    bool runOcr = true,
+    int rotateDeg = 0,
   }) async {
-    final request =
-        http.MultipartRequest('POST', Uri.parse('$_baseUrl/api/v1/documents'));
+    final uri = Uri.parse('$_baseUrl/api/v1/documents').replace(
+      queryParameters: {
+        if (!runOcr) 'run_ocr': 'false',
+        if (rotateDeg % 360 != 0) 'rotate_deg': '${rotateDeg % 360}',
+      },
+    );
+    final request = http.MultipartRequest('POST', uri);
     if (_token != null && _token!.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $_token';
     }
@@ -335,13 +342,18 @@ class StockFlowApiClient {
     return DocumentDetailModel.fromJson(_decodeJson(resp));
   }
 
-  Future<DocumentDetailModel> reprocessOcr(String documentId) async {
+  Future<DocumentDetailModel> reprocessOcr(
+    String documentId, {
+    int rotateDeg = 0,
+  }) async {
     final safeId = Uri.encodeComponent(documentId);
+    final uri = Uri.parse('$_baseUrl/api/v1/documents/$safeId/reprocess').replace(
+      queryParameters: {
+        if (rotateDeg % 360 != 0) 'rotate_deg': '${rotateDeg % 360}',
+      },
+    );
     final resp = await _client
-        .post(
-          Uri.parse('$_baseUrl/api/v1/documents/$safeId/reprocess'),
-          headers: _headers(),
-        )
+        .post(uri, headers: _headers())
         .timeout(_ocrTimeout);
     return DocumentDetailModel.fromJson(_decodeJson(resp));
   }

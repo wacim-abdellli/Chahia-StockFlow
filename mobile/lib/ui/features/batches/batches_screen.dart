@@ -8,18 +8,16 @@ class BatchesScreen extends StatefulWidget {
   const BatchesScreen({
     super.key,
     required this.apiClient,
-    this.verifiedDocument,
-    this.activeBatchId,
+    required this.activeBatchId,
     this.onActiveBatchChanged,
-    this.onDocumentUpdated,
+    this.onSelectDocument,
     this.refreshTrigger = 0,
   });
 
   final StockFlowApiClient apiClient;
-  final DocumentDetailModel? verifiedDocument;
   final String? activeBatchId;
   final void Function(BatchSummaryModel? batch)? onActiveBatchChanged;
-  final void Function(DocumentDetailModel doc)? onDocumentUpdated;
+  final void Function(DocumentDetailModel doc)? onSelectDocument;
   final int refreshTrigger;
 
   @override
@@ -27,11 +25,10 @@ class BatchesScreen extends StatefulWidget {
 }
 
 class _BatchesScreenState extends State<BatchesScreen> {
-  List<BatchSummaryModel> _batches = [];
-  bool _loading = false;
-  bool _busy = false;
-  String? _feedback;
-  bool _isError = false;
+  List<BatchSummaryModel> _batches = const [];
+  bool _loading = true;
+  String? _error;
+  String? _lastNotifiedSignature;
 
   @override
   void initState() {
@@ -47,154 +44,157 @@ class _BatchesScreenState extends State<BatchesScreen> {
     }
   }
 
+  void _notifyActiveBatchIfChanged(BatchSummaryModel? batch) {
+    final sig = batch == null
+        ? 'none'
+        : '${batch.id}:${batch.totalDocuments}:${batch.status}';
+    if (sig == _lastNotifiedSignature) return;
+    _lastNotifiedSignature = sig;
+    widget.onActiveBatchChanged?.call(batch);
+  }
+
   Future<void> _loadBatches() async {
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final list = await widget.apiClient.listBatches();
       if (!mounted) return;
-      setState(() => _batches = list);
+      setState(() {
+        _batches = list;
+        _loading = false;
+      });
       if (widget.activeBatchId != null) {
-        final found = list.where((b) => b.id == widget.activeBatchId).firstOrNull;
-        widget.onActiveBatchChanged?.call(found);
+        final match = list.where((b) => b.id == widget.activeBatchId).toList();
+        _notifyActiveBatchIfChanged(match.isNotEmpty ? match.first : null);
+      } else {
+        _lastNotifiedSignature = 'none';
       }
     } catch (err) {
-      if (mounted) {
-        setState(() {
-          _feedback = formatFriendlyError(err);
-          _isError = true;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _loading = false);
+      if (!mounted) return;
+      setState(() {
+        _error = formatFriendlyError(err);
+        _loading = false;
+      });
     }
   }
 
   Future<void> _createBatch() async {
-    final result = await showDialog<({String title, int target})>(
+    final payload = await showDialog<({String title, int target})>(
       context: context,
-      builder: (ctx) => const _CreateBatchDialog(),
+      builder: (_) => const _CreateBatchDialog(),
     );
-    if (result == null || !mounted) return;
-
-    setState(() {
-      _busy = true;
-      _feedback = null;
-      _isError = false;
-    });
+    if (payload == null || !mounted) return;
     try {
       final created = await widget.apiClient.createBatch(
-        result.title,
-        targetCount: result.target,
+        payload.title,
+        targetCount: payload.target,
       );
       if (!mounted) return;
-      widget.onActiveBatchChanged?.call(created);
+      _notifyActiveBatchIfChanged(created);
       await _loadBatches();
-      if (mounted) {
-        setState(() {
-          _feedback = 'Lot ${created.batchCode} créé et défini comme lot actif.';
-          _isError = false;
-        });
-      }
     } catch (err) {
-      if (mounted) {
-        setState(() {
-          _feedback = formatFriendlyError(err);
-          _isError = true;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatFriendlyError(err))),
+      );
     }
   }
 
   Future<void> _addVerifiedDoc(BatchSummaryModel batch) async {
-    final doc = widget.verifiedDocument;
-    if (doc == null || _busy) return;
-    setState(() {
-      _busy = true;
-      _feedback = null;
-      _isError = false;
-    });
     try {
-      final updated = await widget.apiClient.addDocumentToBatch(
-        batchId: batch.id,
-        documentId: doc.id,
-      );
-      final refreshedDoc = await widget.apiClient.getDocument(doc.id);
+      final verifiedDocs =
+          await widget.apiClient.listDocuments(statusFilter: 'verified');
       if (!mounted) return;
-      widget.onDocumentUpdated?.call(refreshedDoc);
-      setState(() {
-        _feedback =
-            'Bon ${doc.documentNumber} ajouté à ${updated.batchCode} (${updated.totalDocuments} Bons).';
-        _isError = false;
-      });
+      if (verifiedDocs.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Aucun Bon vérifié disponible. Vérifiez d\'abord un Bon.'),
+          ),
+        );
+        return;
+      }
+      final picked = await showModalBottomSheet<DocumentSummaryModel>(
+        context: context,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => ListView.separated(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          itemCount: verifiedDocs.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (_, idx) {
+            final doc = verifiedDocs[idx];
+            return ListTile(
+              onTap: () => Navigator.of(ctx).pop(doc),
+              title: Text(
+                doc.paperBonNumber?.isNotEmpty == true
+                    ? 'Bon n° ${doc.paperBonNumber}'
+                    : doc.documentNumber,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text('${doc.documentNumber} · ${doc.lineCount} article(s)'),
+              trailing: const Icon(Icons.add_circle_outline,
+                  color: StockFlowTheme.emerald),
+            );
+          },
+        ),
+      );
+      if (picked == null || !mounted) return;
+      await widget.apiClient.addDocumentToBatch(
+        batchId: batch.id,
+        documentId: picked.id,
+      );
+      if (!mounted) return;
       await _loadBatches();
     } catch (err) {
-      if (mounted) {
-        setState(() {
-          _feedback = formatFriendlyError(err);
-          _isError = true;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatFriendlyError(err))),
+      );
     }
   }
 
   Future<void> _submitBatch(BatchSummaryModel batch) async {
-    if (batch.totalDocuments == 0) {
-      setState(() {
-        _feedback = 'Impossible de soumettre un lot vide.';
-        _isError = true;
-      });
-      return;
-    }
-    final ok = await showDialog<bool>(
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Soumettre au Chef ?'),
+        title: const Text('Envoyer au Chef ?'),
         content: Text(
-          'Verrouiller le lot ${batch.batchCode} (${batch.totalDocuments} Bons) et l’envoyer pour validation ?',
+          'Soumettre "${batch.title}" (${batch.totalDocuments} Bon(s)) pour validation ?',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Annuler'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Soumettre'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Envoyer'),
           ),
         ],
       ),
     );
-    if (ok != true || !mounted) return;
-
-    setState(() {
-      _busy = true;
-      _feedback = null;
-      _isError = false;
-    });
+    if (confirmed != true || !mounted) return;
     try {
       await widget.apiClient.submitBatch(batch.id);
       if (!mounted) return;
       if (widget.activeBatchId == batch.id) {
-        widget.onActiveBatchChanged?.call(null);
+        _notifyActiveBatchIfChanged(null);
       }
-      setState(() {
-        _feedback = 'Lot ${batch.batchCode} transmis au Chef.';
-        _isError = false;
-      });
       await _loadBatches();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Lot envoyé au Chef.')),
+      );
     } catch (err) {
-      if (mounted) {
-        setState(() {
-          _feedback = formatFriendlyError(err);
-          _isError = true;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatFriendlyError(err))),
+      );
     }
   }
 
@@ -205,293 +205,374 @@ class _BatchesScreenState extends State<BatchesScreen> {
       await showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
-        useSafeArea: true,
+        backgroundColor: Colors.white,
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setSheetState) => DraggableScrollableSheet(
-            expand: false,
-            initialChildSize: 0.65,
-            minChildSize: 0.4,
-            maxChildSize: 0.9,
-            builder: (_, scrollCtrl) => ListView(
-              controller: scrollCtrl,
-              padding: const EdgeInsets.all(16),
-              children: [
-                Row(
+        builder: (ctx) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.65,
+          maxChildSize: 0.9,
+          builder: (_, scrollCtrl) => Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+                child: Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        detail.batch.batchCode,
-                        style: Theme.of(ctx).textTheme.titleLarge?.copyWith(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            detail.batch.title,
+                            style: const TextStyle(
+                              fontSize: 16,
                               fontWeight: FontWeight.w700,
                             ),
-                      ),
-                    ),
-                    StockFlowStatusBadge(status: detail.batch.status),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '${detail.batch.title} • Contributeurs : ${detail.contributors.isEmpty ? "—" : detail.contributors.join(", ")}',
-                  style: const TextStyle(color: Color(0xFF64748B)),
-                ),
-                const SizedBox(height: 12),
-                if (detail.duplicateWarnings.isNotEmpty)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFEF3C7),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: detail.duplicateWarnings
-                          .map((w) => Text(w, style: const TextStyle(fontWeight: FontWeight.w600)))
-                          .toList(),
-                    ),
-                  ),
-                ...detail.documents.map(
-                  (d) => Card(
-                    child: ListTile(
-                      title: Text(d.documentNumber),
-                      subtitle: Text('${d.lineCount} ligne(s)'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          StockFlowStatusBadge(status: d.status),
-                          if (detail.batch.status == 'open')
-                            IconButton(
-                              tooltip: 'Retirer du lot',
-                              icon: const Icon(Icons.remove_circle_outline,
-                                  color: Color(0xFFDC2626)),
-                              onPressed: () async {
-                                try {
-                                  await widget.apiClient.removeDocumentFromBatch(
-                                    batchId: detail.batch.id,
-                                    documentId: d.id,
-                                  );
-                                  if (ctx.mounted) Navigator.pop(ctx);
-                                  await _loadBatches();
-                                } catch (e) {
-                                  if (mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(content: Text(formatFriendlyError(e))),
-                                    );
-                                  }
-                                }
-                              },
+                          ),
+                          Text(
+                            '${detail.batch.batchCode} · ${detail.batch.totalDocuments} Bon(s)',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              color: StockFlowTheme.slateMuted,
                             ),
+                          ),
                         ],
                       ),
                     ),
-                  ),
+                    IconButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: detail.documents.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'Aucun Bon dans ce lot.',
+                          style: TextStyle(color: StockFlowTheme.slateMuted),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: scrollCtrl,
+                        padding: const EdgeInsets.all(14),
+                        itemCount: detail.documents.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (_, idx) {
+                          final doc = detail.documents[idx];
+                          return ListTile(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: const BorderSide(
+                                  color: StockFlowTheme.slateBorder),
+                            ),
+                            onTap: widget.onSelectDocument == null
+                                ? null
+                                : () async {
+                                    Navigator.of(ctx).pop();
+                                    final full = await widget.apiClient
+                                        .getDocument(doc.id);
+                                    widget.onSelectDocument?.call(full);
+                                  },
+                            title: Text(
+                              doc.paperBonNumber?.isNotEmpty == true
+                                  ? 'Bon n° ${doc.paperBonNumber}'
+                                  : doc.documentNumber,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              '${doc.documentNumber} · ${doc.lineCount} article(s)',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            trailing: detail.batch.status == 'open'
+                                ? IconButton(
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () async {
+                                      await widget.apiClient
+                                          .removeDocumentFromBatch(
+                                        batchId: detail.batch.id,
+                                        documentId: doc.id,
+                                      );
+                                      if (!ctx.mounted) return;
+                                      Navigator.of(ctx).pop();
+                                      _loadBatches();
+                                    },
+                                  )
+                                : StockFlowStatusBadge(status: doc.status),
+                          );
+                        },
+                      ),
+              ),
+            ],
           ),
         ),
       );
     } catch (err) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(formatFriendlyError(err))),
-        );
-      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatFriendlyError(err))),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final verifiedDoc = widget.verifiedDocument;
-    return RefreshIndicator(
-      onRefresh: _loadBatches,
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Row(
+    return Column(
+      children: [
+        Container(
+          color: StockFlowTheme.slateSurface,
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+          child: Row(
             children: [
               Expanded(
                 child: Text(
-                  'Lots partagés (30–50 Bons)',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
+                  'Mes Lots (${_batches.length})',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: StockFlowTheme.ink,
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
               FilledButton.icon(
-                onPressed: _busy ? null : _createBatch,
-                icon: const Icon(Icons.add),
-                label: const Text('Nouveau Lot'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 40),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                ),
+                onPressed: _createBatch,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Nouveau lot'),
               ),
             ],
           ),
-          if (verifiedDoc != null && verifiedDoc.status == 'verified')
-            Container(
-              margin: const EdgeInsets.only(top: 10),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xFFECFDF5),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFF6EE7B7)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.check_circle, color: Color(0xFF047857)),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Bon ${verifiedDoc.documentNumber} vérifié et prêt à être ajouté à un lot ouvert.',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF065F46),
-                      ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _loadBatches,
+            color: StockFlowTheme.emerald,
+            child: _loading
+                ? const Center(
+                    child: CircularProgressIndicator(
+                      color: StockFlowTheme.emerald,
                     ),
-                  ),
-                ],
-              ),
-            ),
-          if (_feedback != null) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: _isError
-                    ? const Color(0xFFFEF2F2)
-                    : const Color(0xFFEFF6FF),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _isError
-                      ? const Color(0xFFFCA5A5)
-                      : const Color(0xFF93C5FD),
-                ),
-              ),
-              child: Text(
-                _feedback!,
-                style: TextStyle(
-                  fontWeight: FontWeight.w600,
-                  color: _isError
-                      ? const Color(0xFF991B1B)
-                      : const Color(0xFF1E3A8A),
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 10),
-          if (_loading && _batches.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_batches.isEmpty)
-            const Card(
-              child: Padding(
-                padding: EdgeInsets.all(24),
-                child: Column(
-                  children: [
-                    Icon(Icons.inventory_2_outlined,
-                        size: 40, color: Color(0xFF94A3B8)),
-                    SizedBox(height: 8),
-                    Text(
-                      'Aucun lot créé pour le moment. Appuyez sur « Nouveau Lot ».',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Color(0xFF64748B)),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          else
-            ..._batches.map((batch) {
-              final progress = batch.targetCount > 0
-                  ? (batch.totalDocuments / batch.targetCount).clamp(0.0, 1.0)
-                  : 0.0;
-              final isActive = widget.activeBatchId == batch.id;
-              return Card(
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(14),
-                  onTap: () => _openBatchDetail(batch),
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                batch.batchCode,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontFamily: 'monospace',
-                                  fontSize: 15,
-                                ),
-                              ),
-                            ),
-                            StockFlowStatusBadge(status: batch.status),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text(batch.title),
-                        const SizedBox(height: 8),
-                        LinearProgressIndicator(
-                          value: progress,
-                          minHeight: 7,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${batch.totalDocuments} / ${batch.targetCount} Bons'
-                          '${batch.registeredDocuments > 0 ? " • ${batch.registeredDocuments} enregistrés Sage" : ""}',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF64748B),
+                  )
+                : _error != null
+                    ? ListView(
+                        padding: const EdgeInsets.all(24),
+                        children: [
+                          Text(
+                            _error!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: StockFlowTheme.rose),
                           ),
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            if (batch.status == 'open')
-                              ChoiceChip(
-                                label: Text(isActive
-                                    ? 'Lot actif'
-                                    : 'Définir actif'),
-                                selected: isActive,
-                                onSelected: (_) =>
-                                    widget.onActiveBatchChanged?.call(
-                                  isActive ? null : batch,
+                          const SizedBox(height: 12),
+                          Center(
+                            child: OutlinedButton(
+                              onPressed: _loadBatches,
+                              child: const Text('Réessayer'),
+                            ),
+                          ),
+                        ],
+                      )
+                    : _batches.isEmpty
+                        ? ListView(
+                            padding: const EdgeInsets.all(32),
+                            children: const [
+                              Icon(
+                                Icons.inventory_2_outlined,
+                                size: 46,
+                                color: StockFlowTheme.slateMuted,
+                              ),
+                              SizedBox(height: 10),
+                              Text(
+                                'Aucun lot pour le moment',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            if (batch.status == 'open' &&
-                                verifiedDoc != null &&
-                                verifiedDoc.status == 'verified')
-                              FilledButton(
-                                onPressed:
-                                    _busy ? null : () => _addVerifiedDoc(batch),
-                                child: Text(
-                                    'Ajouter ${verifiedDoc.documentNumber}'),
+                              SizedBox(height: 4),
+                              Text(
+                                'Appuyez sur "Nouveau lot" pour commencer.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: StockFlowTheme.slateMuted,
+                                ),
                               ),
-                            if (batch.status == 'open')
-                              OutlinedButton(
-                                onPressed:
-                                    _busy ? null : () => _submitBatch(batch),
-                                child: const Text('Soumettre au Chef'),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            }),
-        ],
-      ),
+                            ],
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.all(16),
+                            itemCount: _batches.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 10),
+                            itemBuilder: (_, idx) {
+                              final b = _batches[idx];
+                              final isActive = widget.activeBatchId == b.id;
+                              final isOpen = b.status == 'open';
+                              final ratio = b.targetCount > 0
+                                  ? (b.totalDocuments / b.targetCount)
+                                      .clamp(0.0, 1.0)
+                                  : 0.0;
+
+                              return Card(
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                  side: BorderSide(
+                                    color: isActive
+                                        ? StockFlowTheme.emerald
+                                        : StockFlowTheme.slateBorder,
+                                    width: isActive ? 1.5 : 1,
+                                  ),
+                                ),
+                                child: InkWell(
+                                  onTap: () => _openBatchDetail(b),
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(14),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    b.title,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 15,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                      color: StockFlowTheme.ink,
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    '${b.batchCode} · ${b.totalDocuments}/${b.targetCount} Bons',
+                                                    style: const TextStyle(
+                                                      fontSize: 12.5,
+                                                      color: StockFlowTheme
+                                                          .slateMuted,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            StockFlowStatusBadge(
+                                                status: b.status),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 10),
+                                        ClipRRect(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          child: LinearProgressIndicator(
+                                            value: ratio,
+                                            minHeight: 6,
+                                            backgroundColor:
+                                                const Color(0xFFF1F5F9),
+                                            color: StockFlowTheme.emerald,
+                                          ),
+                                        ),
+                                        if (isOpen) ...[
+                                          const SizedBox(height: 12),
+                                          Wrap(
+                                            spacing: 8,
+                                            runSpacing: 8,
+                                            crossAxisAlignment:
+                                                WrapCrossAlignment.center,
+                                            children: [
+                                              if (!isActive)
+                                                OutlinedButton(
+                                                  style:
+                                                      OutlinedButton.styleFrom(
+                                                    minimumSize:
+                                                        const Size(0, 38),
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 12),
+                                                  ),
+                                                  onPressed: () =>
+                                                      _notifyActiveBatchIfChanged(
+                                                          b),
+                                                  child:
+                                                      const Text('Activer'),
+                                                )
+                                              else
+                                                Container(
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 6),
+                                                  decoration: BoxDecoration(
+                                                    color: StockFlowTheme
+                                                        .emeraldSoft,
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            999),
+                                                  ),
+                                                  child: const Text(
+                                                    'Actif',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                      color: StockFlowTheme
+                                                          .emerald,
+                                                    ),
+                                                  ),
+                                                ),
+                                              OutlinedButton(
+                                                style: OutlinedButton.styleFrom(
+                                                  minimumSize:
+                                                      const Size(0, 38),
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                      horizontal: 12),
+                                                ),
+                                                onPressed: () =>
+                                                    _addVerifiedDoc(b),
+                                                child: const Text('+ Bon'),
+                                              ),
+                                              if (b.totalDocuments > 0)
+                                                FilledButton(
+                                                  style: FilledButton.styleFrom(
+                                                    minimumSize:
+                                                        const Size(0, 38),
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 14),
+                                                  ),
+                                                  onPressed: () =>
+                                                      _submitBatch(b),
+                                                  child: const Text(
+                                                      'Envoyer au Chef'),
+                                                ),
+                                            ],
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -504,8 +585,19 @@ class _CreateBatchDialog extends StatefulWidget {
 }
 
 class _CreateBatchDialogState extends State<_CreateBatchDialog> {
-  final _titleCtrl = TextEditingController(text: 'Lot Magasinier');
-  final _targetCtrl = TextEditingController(text: '40');
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _targetCtrl;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _titleCtrl = TextEditingController(
+      text: 'Lot ${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}',
+    );
+    _targetCtrl = TextEditingController(text: '40');
+  }
 
   @override
   void dispose() {
@@ -514,39 +606,56 @@ class _CreateBatchDialogState extends State<_CreateBatchDialog> {
     super.dispose();
   }
 
+  void _submit() {
+    final title = _titleCtrl.text.trim();
+    if (title.isEmpty) {
+      setState(() => _error = 'Saisissez un titre.');
+      return;
+    }
+    final target = int.tryParse(_targetCtrl.text.trim()) ?? 40;
+    if (target < 1 || target > 100) {
+      setState(() => _error = 'Objectif entre 1 et 100.');
+      return;
+    }
+    Navigator.of(context).pop((title: title, target: target));
+  }
+
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Créer un nouveau Lot'),
+      title: const Text('Nouveau lot', style: TextStyle(fontSize: 17)),
       content: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           TextField(
             controller: _titleCtrl,
-            decoration: const InputDecoration(labelText: 'Libellé du lot'),
+            decoration: const InputDecoration(labelText: 'Nom du lot'),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           TextField(
             controller: _targetCtrl,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'Objectif Bons (30–50)'),
+            decoration: const InputDecoration(
+              labelText: 'Nombre cible de Bons',
+            ),
           ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              style: const TextStyle(color: StockFlowTheme.rose, fontSize: 12),
+            ),
+          ],
         ],
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('Annuler'),
         ),
         FilledButton(
-          onPressed: () {
-            final title = _titleCtrl.text.trim().isEmpty
-                ? 'Lot Magasinier'
-                : _titleCtrl.text.trim();
-            final target =
-                (int.tryParse(_targetCtrl.text.trim()) ?? 40).clamp(1, 100);
-            Navigator.pop(context, (title: title, target: target));
-          },
+          onPressed: _submit,
           child: const Text('Créer'),
         ),
       ],
