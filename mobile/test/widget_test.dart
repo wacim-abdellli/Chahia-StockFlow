@@ -12,6 +12,7 @@ import 'package:chahia_stockflow/data/repositories/stockflow_repository.dart';
 import 'package:chahia_stockflow/data/services/offline_queue_service.dart';
 import 'package:chahia_stockflow/data/services/stockflow_api_client.dart';
 import 'package:chahia_stockflow/main.dart';
+import 'package:chahia_stockflow/ui/features/batches/batches_screen.dart';
 import 'package:chahia_stockflow/ui/features/verification/verification_screen.dart';
 
 void main() {
@@ -201,5 +202,47 @@ void main() {
     await tester.tap(find.byKey(const Key('confirm_bon_button')));
     await tester.pumpAndSettle();
     expect(confirmedCalled, isTrue);
+  });
+
+  testWidgets('BatchesScreen creates a new lot without controller disposal error', (tester) async {
+    bool createCalled = false;
+    final mockClient = MockClient((request) async {
+      if (request.url.path == '/api/v1/batches' && request.method == 'GET') {
+        return http.Response(jsonEncode([]), 200);
+      }
+      if (request.url.path == '/api/v1/batches' && request.method == 'POST') {
+        createCalled = true;
+        return http.Response(
+          jsonEncode({
+            'id': 'b1',
+            'batch_code': 'BATCH-20261203-001',
+            'title': 'Lot Test 1',
+            'status': 'open',
+            'target_count': 40,
+            'document_count': 0,
+            'registered_count': 0,
+          }),
+          201,
+        );
+      }
+      return http.Response('{}', 404);
+    });
+    final api = StockFlowApiClient(baseUrl: 'http://localhost:8000', httpClient: mockClient);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: BatchesScreen(apiClient: api),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Nouveau Lot'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Créer'));
+    await tester.pumpAndSettle();
+
+    expect(createCalled, isTrue);
   });
 }

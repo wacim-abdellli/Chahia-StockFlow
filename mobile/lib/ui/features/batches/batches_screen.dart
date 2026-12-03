@@ -70,44 +70,11 @@ class _BatchesScreenState extends State<BatchesScreen> {
   }
 
   Future<void> _createBatch() async {
-    final titleCtrl = TextEditingController(text: 'Lot Magasinier');
-    final targetCtrl = TextEditingController(text: '40');
-    final ok = await showDialog<bool>(
+    final result = await showDialog<({String title, int target})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Créer un nouveau Lot'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: titleCtrl,
-              decoration: const InputDecoration(labelText: 'Libellé du lot'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: targetCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Objectif Bons (30–50)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Annuler'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Créer'),
-          ),
-        ],
-      ),
+      builder: (ctx) => const _CreateBatchDialog(),
     );
-    final title = titleCtrl.text.trim().isEmpty ? 'Lot Magasinier' : titleCtrl.text.trim();
-    final target = (int.tryParse(targetCtrl.text.trim()) ?? 40).clamp(1, 100);
-    titleCtrl.dispose();
-    targetCtrl.dispose();
-    if (ok != true || !mounted) return;
+    if (result == null || !mounted) return;
 
     setState(() {
       _busy = true;
@@ -115,7 +82,10 @@ class _BatchesScreenState extends State<BatchesScreen> {
       _isError = false;
     });
     try {
-      final created = await widget.apiClient.createBatch(title, targetCount: target);
+      final created = await widget.apiClient.createBatch(
+        result.title,
+        targetCount: result.target,
+      );
       if (!mounted) return;
       widget.onActiveBatchChanged?.call(created);
       await _loadBatches();
@@ -522,6 +492,64 @@ class _BatchesScreenState extends State<BatchesScreen> {
             }),
         ],
       ),
+    );
+  }
+}
+
+class _CreateBatchDialog extends StatefulWidget {
+  const _CreateBatchDialog();
+
+  @override
+  State<_CreateBatchDialog> createState() => _CreateBatchDialogState();
+}
+
+class _CreateBatchDialogState extends State<_CreateBatchDialog> {
+  final _titleCtrl = TextEditingController(text: 'Lot Magasinier');
+  final _targetCtrl = TextEditingController(text: '40');
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _targetCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Créer un nouveau Lot'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _titleCtrl,
+            decoration: const InputDecoration(labelText: 'Libellé du lot'),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _targetCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'Objectif Bons (30–50)'),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Annuler'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final title = _titleCtrl.text.trim().isEmpty
+                ? 'Lot Magasinier'
+                : _titleCtrl.text.trim();
+            final target =
+                (int.tryParse(_targetCtrl.text.trim()) ?? 40).clamp(1, 100);
+            Navigator.pop(context, (title: title, target: target));
+          },
+          child: const Text('Créer'),
+        ),
+      ],
     );
   }
 }

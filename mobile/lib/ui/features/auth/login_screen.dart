@@ -57,128 +57,11 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _openServerSettings() async {
-    final urlCtrl = TextEditingController(
-      text: widget.repository.apiClient.baseUrl,
-    );
-    String? pingMessage;
-    bool? pingOk;
-    bool testing = false;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Serveur StockFlow'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'Adresse du backend (USB: http://127.0.0.1:8000, Wi-Fi: IP du PC).',
-                  style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: urlCtrl,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  decoration: const InputDecoration(
-                    labelText: 'URL API',
-                    hintText: 'http://127.0.0.1:8000',
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    ActionChip(
-                      label: const Text('Câble USB (127.0.0.1)'),
-                      onPressed: () =>
-                          setDialogState(() => urlCtrl.text = 'http://127.0.0.1:8000'),
-                    ),
-                    ActionChip(
-                      label: const Text('Émulateur (10.0.2.2)'),
-                      onPressed: () =>
-                          setDialogState(() => urlCtrl.text = 'http://10.0.2.2:8000'),
-                    ),
-                  ],
-                ),
-                if (urlCtrl.text.trim().startsWith('http://'))
-                  const Padding(
-                    padding: EdgeInsets.only(top: 8),
-                    child: Text(
-                      'Connexion HTTP locale active (utilisez HTTPS hors réseau interne).',
-                      style: TextStyle(fontSize: 12, color: Color(0xFFB45309)),
-                    ),
-                  ),
-                if (pingMessage != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: Text(
-                      pingMessage!,
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: pingOk == true
-                            ? const Color(0xFF15803D)
-                            : const Color(0xFFB91C1C),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: testing
-                  ? null
-                  : () async {
-                      final candidate = urlCtrl.text.trim();
-                      if (candidate.isEmpty) return;
-                      setDialogState(() {
-                        testing = true;
-                        pingMessage = null;
-                      });
-                      widget.repository.apiClient.setBaseUrl(candidate);
-                      try {
-                        final ok = await widget.repository.apiClient.checkHealth();
-                        setDialogState(() {
-                          pingOk = ok;
-                          pingMessage =
-                              ok ? 'Serveur joignable !' : 'Réponse inattendue';
-                        });
-                      } catch (e) {
-                        setDialogState(() {
-                          pingOk = false;
-                          pingMessage = formatFriendlyError(e);
-                        });
-                      } finally {
-                        setDialogState(() => testing = false);
-                      }
-                    },
-              child: Text(testing ? 'Test...' : 'Tester'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Annuler'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                final candidate = urlCtrl.text.trim();
-                if (candidate.isNotEmpty) {
-                  widget.repository.apiClient.setBaseUrl(candidate);
-                  await widget.repository.queueService.saveServerUrl(candidate);
-                }
-                if (ctx.mounted) Navigator.pop(ctx);
-                if (mounted) setState(() {});
-              },
-              child: const Text('Enregistrer'),
-            ),
-          ],
-        ),
-      ),
+      builder: (ctx) => _ServerSettingsDialog(repository: widget.repository),
     );
-    urlCtrl.dispose();
+    if (mounted) setState(() {});
   }
 
   @override
@@ -364,6 +247,148 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ServerSettingsDialog extends StatefulWidget {
+  const _ServerSettingsDialog({required this.repository});
+
+  final StockFlowRepository repository;
+
+  @override
+  State<_ServerSettingsDialog> createState() => _ServerSettingsDialogState();
+}
+
+class _ServerSettingsDialogState extends State<_ServerSettingsDialog> {
+  late final TextEditingController _urlCtrl;
+  String? _pingMessage;
+  bool? _pingOk;
+  bool _testing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlCtrl = TextEditingController(text: widget.repository.apiClient.baseUrl);
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Serveur StockFlow'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Adresse du backend (USB: http://127.0.0.1:8000, Wi-Fi: IP du PC).',
+              style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _urlCtrl,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: 'URL API',
+                hintText: 'http://127.0.0.1:8000',
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              children: [
+                ActionChip(
+                  label: const Text('Câble USB (127.0.0.1)'),
+                  onPressed: () =>
+                      setState(() => _urlCtrl.text = 'http://127.0.0.1:8000'),
+                ),
+                ActionChip(
+                  label: const Text('Émulateur (10.0.2.2)'),
+                  onPressed: () =>
+                      setState(() => _urlCtrl.text = 'http://10.0.2.2:8000'),
+                ),
+              ],
+            ),
+            if (_urlCtrl.text.trim().startsWith('http://'))
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'Connexion HTTP locale active (utilisez HTTPS hors réseau interne).',
+                  style: TextStyle(fontSize: 12, color: Color(0xFFB45309)),
+                ),
+              ),
+            if (_pingMessage != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(
+                  _pingMessage!,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: _pingOk == true
+                        ? const Color(0xFF15803D)
+                        : const Color(0xFFB91C1C),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _testing
+              ? null
+              : () async {
+                  final candidate = _urlCtrl.text.trim();
+                  if (candidate.isEmpty) return;
+                  setState(() {
+                    _testing = true;
+                    _pingMessage = null;
+                  });
+                  widget.repository.apiClient.setBaseUrl(candidate);
+                  try {
+                    final ok = await widget.repository.apiClient.checkHealth();
+                    if (!mounted) return;
+                    setState(() {
+                      _pingOk = ok;
+                      _pingMessage =
+                          ok ? 'Serveur joignable !' : 'Réponse inattendue';
+                    });
+                  } catch (e) {
+                    if (!mounted) return;
+                    setState(() {
+                      _pingOk = false;
+                      _pingMessage = formatFriendlyError(e);
+                    });
+                  } finally {
+                    if (mounted) setState(() => _testing = false);
+                  }
+                },
+          child: Text(_testing ? 'Test...' : 'Tester'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Annuler'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            final candidate = _urlCtrl.text.trim();
+            if (candidate.isNotEmpty) {
+              widget.repository.apiClient.setBaseUrl(candidate);
+              await widget.repository.queueService.saveServerUrl(candidate);
+            }
+            if (context.mounted) Navigator.pop(context);
+          },
+          child: const Text('Enregistrer'),
+        ),
+      ],
     );
   }
 }

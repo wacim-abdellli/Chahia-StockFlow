@@ -198,264 +198,23 @@ class _VerificationScreenState extends State<VerificationScreen> {
     }
     if (!mounted) return;
 
-    final searchCtrl = TextEditingController();
-    final codeCtrl = TextEditingController(
-      text: existingLine?.enteredArticleCode ?? existingLine?.rawOcrCode ?? '',
-    );
-    final qtyCtrl = TextEditingController(
-      text: existingLine?.quantity ?? existingLine?.rawOcrQty ?? '1',
-    );
-    final unitCtrl = TextEditingController(text: existingLine?.unit ?? '');
-    final lotCtrl = TextEditingController(text: existingLine?.lotNumber ?? '');
-
-    Timer? debounce;
-    List<ArticleModel> suggestions = initialSuggestions;
-    bool searching = false;
-    String? localValidation;
-
-    final saved = await showModalBottomSheet<bool>(
+    final result = await showModalBottomSheet<
+        ({String code, String qty, String unit, String lot})>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          void adjustQty(double delta) {
-            final cur =
-                double.tryParse(_normalizeDecimal(qtyCtrl.text)) ?? 0.0;
-            final next = (cur + delta).clamp(0.5, 999999.0);
-            final formatted = next == next.roundToDouble()
-                ? next.toInt().toString()
-                : next.toStringAsFixed(2);
-            setSheetState(() => qtyCtrl.text = formatted);
-          }
-
-          return Padding(
-            padding: EdgeInsets.only(
-              left: 16,
-              right: 16,
-              top: 16,
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          existingLine != null
-                              ? 'Modifier ligne #${existingLine.lineIndex}'
-                              : 'Ajouter un article',
-                          style: Theme.of(ctx).textTheme.titleLarge?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.pop(ctx, false),
-                      ),
-                    ],
-                  ),
-                  if (existingLine != null) ...[
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        'OCR brut : ${existingLine.rawOcrCode ?? "—"} | ${existingLine.rawOcrDesignation ?? "—"} | Qté: ${existingLine.rawOcrQty ?? "—"}'
-                        '${existingLine.quantityRequested != null ? " (Demandée: ${existingLine.quantityRequested})" : ""}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF475569),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                  ],
-                  TextField(
-                    controller: searchCtrl,
-                    decoration: InputDecoration(
-                      labelText: 'Rechercher dans le catalogue',
-                      hintText: 'Code ou désignation...',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: searching
-                          ? const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              ),
-                            )
-                          : null,
-                    ),
-                    onChanged: (q) {
-                      debounce?.cancel();
-                      debounce = Timer(const Duration(milliseconds: 280), () async {
-                        setSheetState(() => searching = true);
-                        try {
-                          final hits = await widget.apiClient.searchArticles(q);
-                          if (ctx.mounted) {
-                            setSheetState(() => suggestions = hits);
-                          }
-                        } catch (_) {
-                        } finally {
-                          if (ctx.mounted) {
-                            setSheetState(() => searching = false);
-                          }
-                        }
-                      });
-                    },
-                  ),
-                  const SizedBox(height: 10),
-                  if (suggestions.isNotEmpty) ...[
-                    const Text(
-                      'Suggestions catalogue :',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      children: suggestions
-                          .map(
-                            (a) => ActionChip(
-                              label: Text(
-                                '${a.code} — ${a.designation} (${a.unit})',
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              onPressed: () {
-                                setSheetState(() {
-                                  codeCtrl.text = a.code;
-                                  unitCtrl.text = a.unit;
-                                  localValidation = null;
-                                });
-                              },
-                            ),
-                          )
-                          .toList(),
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                  TextField(
-                    controller: codeCtrl,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
-                      labelText: 'Code article *',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      IconButton.outlined(
-                        onPressed: () => adjustQty(-1),
-                        icon: const Icon(Icons.remove),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: qtyCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          decoration: const InputDecoration(
-                            labelText: 'Quantité servie *',
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton.outlined(
-                        onPressed: () => adjustQty(1),
-                        icon: const Icon(Icons.add),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: unitCtrl,
-                          textCapitalization: TextCapitalization.characters,
-                          decoration: const InputDecoration(labelText: 'Unité'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: lotCtrl,
-                          textCapitalization: TextCapitalization.characters,
-                          decoration: const InputDecoration(labelText: 'N° de lot'),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (localValidation != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      localValidation!,
-                      style: const TextStyle(
-                        color: Color(0xFFB91C1C),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    onPressed: () {
-                      final code = codeCtrl.text.trim();
-                      final normQty = _normalizeDecimal(qtyCtrl.text);
-                      final parsed = double.tryParse(normQty);
-                      if (code.isEmpty) {
-                        setSheetState(() =>
-                            localValidation = 'Le code article est obligatoire.');
-                        return;
-                      }
-                      if (parsed == null || parsed <= 0) {
-                        setSheetState(() => localValidation =
-                            'Saisissez une quantité positive valide.');
-                        return;
-                      }
-                      Navigator.pop(ctx, true);
-                    },
-                    icon: const Icon(Icons.save_outlined),
-                    label: Text(
-                      existingLine != null
-                          ? 'Enregistrer ligne'
-                          : 'Ajouter au Bon',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
+      builder: (_) => _LineEditorSheet(
+        apiClient: widget.apiClient,
+        existingLine: existingLine,
+        initialSuggestions: initialSuggestions,
+        normalizeDecimal: _normalizeDecimal,
       ),
     );
 
-    debounce?.cancel();
-    final chosenCode = codeCtrl.text.trim();
-    final chosenQty = _normalizeDecimal(qtyCtrl.text);
-    final chosenUnit = unitCtrl.text.trim();
-    final chosenLot = lotCtrl.text.trim();
-
-    searchCtrl.dispose();
-    codeCtrl.dispose();
-    qtyCtrl.dispose();
-    unitCtrl.dispose();
-    lotCtrl.dispose();
-
-    if (saved != true || !mounted) return;
+    if (result == null || !mounted) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -466,18 +225,18 @@ class _VerificationScreenState extends State<VerificationScreen> {
         updated = await widget.apiClient.correctLine(
           documentId: doc.id,
           lineId: existingLine.id,
-          articleCode: chosenCode,
-          quantity: chosenQty,
-          unit: chosenUnit.isEmpty ? null : chosenUnit,
-          lotNumber: chosenLot.isEmpty ? null : chosenLot,
+          articleCode: result.code,
+          quantity: result.qty,
+          unit: result.unit.isEmpty ? null : result.unit,
+          lotNumber: result.lot.isEmpty ? null : result.lot,
         );
       } else {
         updated = await widget.apiClient.addLine(
           documentId: doc.id,
-          articleCode: chosenCode,
-          quantity: chosenQty,
-          unit: chosenUnit.isEmpty ? null : chosenUnit,
-          lotNumber: chosenLot.isEmpty ? null : chosenLot,
+          articleCode: result.code,
+          quantity: result.qty,
+          unit: result.unit.isEmpty ? null : result.unit,
+          lotNumber: result.lot.isEmpty ? null : result.lot,
         );
       }
       if (mounted) widget.onDocumentUpdated(updated);
@@ -1142,6 +901,276 @@ class _VerificationScreenState extends State<VerificationScreen> {
             ),
           ),
       ],
+    );
+  }
+}
+
+class _LineEditorSheet extends StatefulWidget {
+  const _LineEditorSheet({
+    required this.apiClient,
+    required this.existingLine,
+    required this.initialSuggestions,
+    required this.normalizeDecimal,
+  });
+
+  final StockFlowApiClient apiClient;
+  final DocumentLineModel? existingLine;
+  final List<ArticleModel> initialSuggestions;
+  final String Function(String raw) normalizeDecimal;
+
+  @override
+  State<_LineEditorSheet> createState() => _LineEditorSheetState();
+}
+
+class _LineEditorSheetState extends State<_LineEditorSheet> {
+  final _searchCtrl = TextEditingController();
+  late final TextEditingController _codeCtrl;
+  late final TextEditingController _qtyCtrl;
+  late final TextEditingController _unitCtrl;
+  late final TextEditingController _lotCtrl;
+
+  Timer? _debounce;
+  late List<ArticleModel> _suggestions;
+  bool _searching = false;
+  String? _localValidation;
+
+  @override
+  void initState() {
+    super.initState();
+    final line = widget.existingLine;
+    _codeCtrl = TextEditingController(
+      text: line?.enteredArticleCode ?? line?.rawOcrCode ?? '',
+    );
+    _qtyCtrl = TextEditingController(
+      text: line?.quantity ?? line?.rawOcrQty ?? '1',
+    );
+    _unitCtrl = TextEditingController(text: line?.unit ?? '');
+    _lotCtrl = TextEditingController(text: line?.lotNumber ?? '');
+    _suggestions = widget.initialSuggestions;
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _searchCtrl.dispose();
+    _codeCtrl.dispose();
+    _qtyCtrl.dispose();
+    _unitCtrl.dispose();
+    _lotCtrl.dispose();
+    super.dispose();
+  }
+
+  void _adjustQty(double delta) {
+    final cur = double.tryParse(widget.normalizeDecimal(_qtyCtrl.text)) ?? 0.0;
+    final next = (cur + delta).clamp(0.5, 999999.0);
+    final formatted = next == next.roundToDouble()
+        ? next.toInt().toString()
+        : next.toStringAsFixed(2);
+    setState(() => _qtyCtrl.text = formatted);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final existingLine = widget.existingLine;
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 16,
+        right: 16,
+        top: 16,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 16,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    existingLine != null
+                        ? 'Modifier ligne #${existingLine.lineIndex}'
+                        : 'Ajouter un article',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+            if (existingLine != null) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Text(
+                  'OCR brut : ${existingLine.rawOcrCode ?? "—"} | ${existingLine.rawOcrDesignation ?? "—"} | Qté: ${existingLine.rawOcrQty ?? "—"}'
+                  '${existingLine.quantityRequested != null ? " (Demandée: ${existingLine.quantityRequested})" : ""}',
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF475569)),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                labelText: 'Rechercher dans le catalogue',
+                hintText: 'Code ou désignation...',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _searching
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : null,
+              ),
+              onChanged: (q) {
+                _debounce?.cancel();
+                _debounce = Timer(const Duration(milliseconds: 280), () async {
+                  if (!mounted) return;
+                  setState(() => _searching = true);
+                  try {
+                    final hits = await widget.apiClient.searchArticles(q);
+                    if (mounted) setState(() => _suggestions = hits);
+                  } catch (_) {
+                  } finally {
+                    if (mounted) setState(() => _searching = false);
+                  }
+                });
+              },
+            ),
+            const SizedBox(height: 10),
+            if (_suggestions.isNotEmpty) ...[
+              const Text(
+                'Suggestions catalogue :',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: _suggestions
+                    .map(
+                      (a) => ActionChip(
+                        label: Text(
+                          '${a.code} — ${a.designation} (${a.unit})',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _codeCtrl.text = a.code;
+                            _unitCtrl.text = a.unit;
+                            _localValidation = null;
+                          });
+                        },
+                      ),
+                    )
+                    .toList(),
+              ),
+              const SizedBox(height: 12),
+            ],
+            TextField(
+              controller: _codeCtrl,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(labelText: 'Code article *'),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                IconButton.outlined(
+                  onPressed: () => _adjustQty(-1),
+                  icon: const Icon(Icons.remove),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _qtyCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration:
+                        const InputDecoration(labelText: 'Quantité servie *'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.outlined(
+                  onPressed: () => _adjustQty(1),
+                  icon: const Icon(Icons.add),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _unitCtrl,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(labelText: 'Unité'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _lotCtrl,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(labelText: 'N° de lot'),
+                  ),
+                ),
+              ],
+            ),
+            if (_localValidation != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _localValidation!,
+                style: const TextStyle(
+                  color: Color(0xFFB91C1C),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () {
+                final code = _codeCtrl.text.trim();
+                final normQty = widget.normalizeDecimal(_qtyCtrl.text);
+                final parsed = double.tryParse(normQty);
+                if (code.isEmpty) {
+                  setState(() =>
+                      _localValidation = 'Le code article est obligatoire.');
+                  return;
+                }
+                if (parsed == null || parsed <= 0) {
+                  setState(() =>
+                      _localValidation = 'Saisissez une quantité positive valide.');
+                  return;
+                }
+                Navigator.pop(context, (
+                  code: code,
+                  qty: normQty,
+                  unit: _unitCtrl.text.trim(),
+                  lot: _lotCtrl.text.trim(),
+                ));
+              },
+              icon: const Icon(Icons.save_outlined),
+              label: Text(
+                existingLine != null ? 'Enregistrer ligne' : 'Ajouter au Bon',
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
