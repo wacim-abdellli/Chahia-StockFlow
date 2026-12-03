@@ -1,9 +1,15 @@
 """FastAPI application entrypoint for Chahia StockFlow."""
 
 import logging
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
+
+_repo_root = Path(__file__).resolve().parents[2]
+if (_repo_root / "sage_agent").is_dir() and str(_repo_root) not in sys.path:
+    sys.path.insert(0, str(_repo_root))
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware

@@ -43,10 +43,12 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-stockflow}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-chahia_stockflow}
       REDIS_URL: redis://redis:6379/0
       STORAGE_ROOT: /data/storage
+      PYTHONPATH: /app:/opt/stockflow
     ports:
       - "8000:8000"
     volumes:
       - ./backend:/app
+      - ./sage_agent:/opt/stockflow/sage_agent
       - stockflow_storage:/data/storage
     depends_on:
       postgres:
@@ -67,8 +69,10 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-stockflow}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-chahia_stockflow}
       REDIS_URL: redis://redis:6379/0
       STORAGE_ROOT: /data/storage
+      PYTHONPATH: /app:/opt/stockflow
     volumes:
       - ./backend:/app
+      - ./sage_agent:/opt/stockflow/sage_agent
       - stockflow_storage:/data/storage
     depends_on:
       postgres:
