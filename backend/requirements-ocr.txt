@@ -1,0 +1,4 @@
+# Optional heavy local OCR engine (install alongside requirements.txt for live PaddleOCR inference)
+-r requirements.txt
+paddlepaddle>=2.6.0
+paddleocr>=2.8.0
