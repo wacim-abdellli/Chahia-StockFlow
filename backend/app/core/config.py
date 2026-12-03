@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     storage_root: str = "./storage"
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
 
+    sage_base_url: str = ""
+    sage_environment: Literal["test", "prod", "mock"] = "test"
+    sage_storage_state_path: str = ""
+
     @field_validator("jwt_secret_key")
     @classmethod
     def validate_jwt_secret_length(cls, value: str) -> str:

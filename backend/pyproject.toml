@@ -5,7 +5,7 @@ description = "Backend API and workflow engine for Chahia StockFlow"
 requires-python = ">=3.12,<3.13"
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", ".."]
 testpaths = ["tests"]
 
 [tool.ruff]

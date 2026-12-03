@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "verified": false,
+  "pending_live_discovery": true,
+  "sage_version": "unknown",
+  "save_vs_register_notes": "UNVERIFIED: Must inspect live Sorties diverses save vs final Enregistrer behavior before automation.",
+  "pages": {
+    "login": {
+      "url_pattern": "",
+      "busy_indicator_css": "",
+      "locators": {}
+    },
+    "dashboard": {
+      "url_pattern": "",
+      "busy_indicator_css": "",
+      "locators": {}
+    },
+    "sorties_diverses": {
+      "url_pattern": "",
+      "busy_indicator_css": "",
+      "locators": {}
+    }
+  },
+  "known_errors": {}
+}
