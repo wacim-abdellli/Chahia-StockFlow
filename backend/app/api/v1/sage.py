@@ -14,11 +14,13 @@ from app.models.sage import SageMovement
 from app.schemas.documents import DocumentSummaryRead
 from app.schemas.sage import (
     SageBatchPrepareResponse,
+    SageBatchReportResponse,
     SageMarkRegisteredRequest,
     SageMovementRead,
 )
 from app.services.documents import to_document_summary
 from app.services.sage import (
+    build_batch_preparation_report,
     get_sage_connector,
     mark_document_registered,
     prepare_batch_in_sage,
@@ -130,3 +132,16 @@ def list_sage_movements(
         stmt = stmt.where(SageMovement.document_id == document_id)
     stmt = stmt.order_by(desc(SageMovement.created_at)).limit(limit)
     return [SageMovementRead.model_validate(m) for m in db.scalars(stmt).all()]
+
+
+@router.get("/batches/{batch_id}/report", response_model=SageBatchReportResponse)
+def get_sage_batch_report(
+    batch_id: UUID,
+    _manager: User = Depends(require_roles(RoleName.MANAGER, RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> SageBatchReportResponse:
+    """Return full preparation report and resume readiness for a batch."""
+    try:
+        return build_batch_preparation_report(db, batch_id=batch_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

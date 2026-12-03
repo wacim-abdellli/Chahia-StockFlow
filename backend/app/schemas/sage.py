@@ -45,3 +45,32 @@ class SageMarkRegisteredRequest(BaseModel):
 
     sage_doc_ref: str | None = Field(default=None, max_length=64)
     comment: str | None = Field(default=None, max_length=500)
+
+
+class SageBatchReportItem(BaseModel):
+    """Per-Bon row in a batch Sage preparation & reconciliation report."""
+
+    document_id: UUID
+    document_number: str
+    paper_bon_number: str | None
+    status: str
+    line_count: int
+    sage_doc_ref: str | None
+    attempt_count: int
+    last_error: str | None
+
+
+class SageBatchReportResponse(BaseModel):
+    """Complete preparation report for manager review and interrupted-batch resume."""
+
+    batch_id: UUID
+    batch_code: str
+    batch_status: str
+    total_documents: int
+    awaiting_manager: int
+    prepared_in_sage: int
+    registered_in_sage: int
+    failed: int
+    rejected: int
+    can_resume: bool
+    items: list[SageBatchReportItem]

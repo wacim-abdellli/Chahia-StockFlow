@@ -19,7 +19,12 @@ from app.models.batches import Approval, Batch, BatchDocument
 from app.models.catalogue import Article, Section
 from app.models.documents import Document
 from app.models.sage import SageMovement, SageSession
-from app.schemas.sage import SageBatchPrepareResponse, SageMovementRead
+from app.schemas.sage import (
+    SageBatchPrepareResponse,
+    SageBatchReportItem,
+    SageBatchReportResponse,
+    SageMovementRead,
+)
 from app.services.audit import record_audit_log
 from sage_agent.adapter import (
     SageArticleLinePayload,
@@ -378,3 +383,91 @@ def mark_document_registered(
     db.commit()
     db.refresh(doc)
     return doc
+
+
+def build_batch_preparation_report(db: Session, *, batch_id: UUID) -> SageBatchReportResponse:
+    """Generate a structured preparation report showing every Bon's Sage state and resume status."""
+    batch = db.scalar(select(Batch).where(Batch.id == batch_id))
+    if batch is None:
+        raise LookupError("Batch not found")
+
+    links = list(
+        db.scalars(
+            select(BatchDocument)
+            .where(BatchDocument.batch_id == batch_id)
+            .order_by(BatchDocument.sequence_no)
+        ).all()
+    )
+    doc_ids = [link.document_id for link in links]
+    docs_by_id = (
+        {
+            d.id: d
+            for d in db.scalars(
+                select(Document).options(selectinload(Document.lines)).where(Document.id.in_(doc_ids))
+            ).all()
+        }
+        if doc_ids
+        else {}
+    )
+    movements = (
+        list(
+            db.scalars(
+                select(SageMovement)
+                .where(SageMovement.document_id.in_(doc_ids))
+                .order_by(SageMovement.attempt_number)
+            ).all()
+        )
+        if doc_ids
+        else []
+    )
+    movs_by_doc: dict[UUID, list[SageMovement]] = {}
+    for m in movements:
+        movs_by_doc.setdefault(m.document_id, []).append(m)
+
+    items: list[SageBatchReportItem] = []
+    awaiting = prepared = registered = failed = rejected = 0
+
+    for link in links:
+        doc = docs_by_id.get(link.document_id)
+        if doc is None:
+            continue
+        doc_movs = movs_by_doc.get(doc.id, [])
+        last_mov = doc_movs[-1] if doc_movs else None
+
+        if doc.status == DocumentStatus.AWAITING_MANAGER.value:
+            awaiting += 1
+        elif doc.status == DocumentStatus.PREPARED_IN_SAGE.value:
+            prepared += 1
+        elif doc.status == DocumentStatus.REGISTERED_IN_SAGE.value:
+            registered += 1
+        elif doc.status == DocumentStatus.FAILED.value:
+            failed += 1
+        elif doc.status == DocumentStatus.REJECTED.value:
+            rejected += 1
+
+        items.append(
+            SageBatchReportItem(
+                document_id=doc.id,
+                document_number=doc.document_number,
+                paper_bon_number=doc.paper_bon_number,
+                status=doc.status,
+                line_count=len(doc.lines),
+                sage_doc_ref=doc.sage_doc_ref,
+                attempt_count=len(doc_movs),
+                last_error=last_mov.error_message if last_mov and doc.status == DocumentStatus.FAILED.value else None,
+            )
+        )
+
+    return SageBatchReportResponse(
+        batch_id=batch.id,
+        batch_code=batch.batch_code,
+        batch_status=batch.status,
+        total_documents=len(items),
+        awaiting_manager=awaiting,
+        prepared_in_sage=prepared,
+        registered_in_sage=registered,
+        failed=failed,
+        rejected=rejected,
+        can_resume=(awaiting > 0 or failed > 0),
+        items=items,
+    )

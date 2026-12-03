@@ -45,7 +45,7 @@ ALLOWED_DOCUMENT_TRANSITIONS: dict[DocumentStatus, frozenset[DocumentStatus]] = 
         {DocumentStatus.NEEDS_CORRECTION, DocumentStatus.VERIFIED, DocumentStatus.FAILED}
     ),
     DocumentStatus.NEEDS_CORRECTION: frozenset(
-        {DocumentStatus.VERIFIED, DocumentStatus.REJECTED}
+        {DocumentStatus.PROCESSING, DocumentStatus.VERIFIED, DocumentStatus.REJECTED}
     ),
     DocumentStatus.VERIFIED: frozenset(
         {DocumentStatus.BATCHED, DocumentStatus.NEEDS_CORRECTION}

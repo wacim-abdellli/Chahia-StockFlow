@@ -5,6 +5,7 @@ import type {
   CatalogueImportSummary,
   DocumentDetail,
   DocumentSummary,
+  SageBatchReport,
   SageMovement,
   SageSessionStatus,
   Section,
@@ -93,6 +94,9 @@ export const apiClient = {
       body: JSON.stringify({ return_for_correction: returnForCorrection, comment }),
     }),
 
+  reprocessDocument: (token: string, documentId: string) =>
+    request<DocumentDetail>(`/documents/${documentId}/reprocess`, token, { method: "POST" }),
+
   listBatches: (token: string) => request<Batch[]>("/batches", token),
 
   getBatchDetail: (token: string, batchId: string) =>
@@ -128,6 +132,9 @@ export const apiClient = {
       `/sage/movements${batchId ? `?batch_id=${encodeURIComponent(batchId)}` : ""}`,
       token
     ),
+
+  getSageBatchReport: (token: string, batchId: string) =>
+    request<SageBatchReport>(`/sage/batches/${batchId}/report`, token),
 
   searchArticles: (token: string, q: string) =>
     request<Article[]>(`/catalogue/articles?q=${encodeURIComponent(q)}&limit=50`, token),

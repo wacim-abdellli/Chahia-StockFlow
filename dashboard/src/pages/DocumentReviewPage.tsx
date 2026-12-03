@@ -85,9 +85,26 @@ export function DocumentReviewPage({
     }
   };
 
+  const handleReprocess = async () => {
+    if (!detail) return;
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const updated = await apiClient.reprocessDocument(token, detail.id);
+      setDetail(updated);
+      setFeedback("OCR relancé sur l'image originale.");
+      onRefresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Échec de relance OCR");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="card" style={{ display: "flex", gap: 12, alignItems: "center" }}>
+      <div className="card" style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
         <label htmlFor="doc-picker">
           <strong>Document :</strong>
         </label>
@@ -104,6 +121,11 @@ export function DocumentReviewPage({
           ))}
         </select>
         {detail && <StatusBadge status={detail.status} />}
+        {detail && (detail.status === "needs_correction" || detail.status === "failed") && (
+          <button className="btn" disabled={busy} onClick={handleReprocess}>
+            Relancer OCR
+          </button>
+        )}
       </div>
 
       {error && <div className="alert-banner alert-danger">{error}</div>}

@@ -38,6 +38,7 @@ from app.services.documents import (
     confirm_document,
     get_document_with_relations,
     ingest_bon_image,
+    reprocess_document_ocr,
     to_document_detail,
     to_document_summary,
     update_document_header,
@@ -206,6 +207,33 @@ def patch_document_line(
             ip_address=get_client_ip(request),
         )
     except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_document_detail(db, updated)
+
+
+@router.post("/{document_id}/reprocess", response_model=DocumentDetailRead)
+def reprocess_bon_ocr(
+    document_id: UUID,
+    request: Request,
+    caller: User = Depends(require_roles(RoleName.WORKER, RoleName.MANAGER, RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+    ocr_engine: OcrEngine = Depends(get_ocr_engine_dep),
+) -> DocumentDetailRead:
+    """Re-run OpenCV preprocessing and local OCR on an unconfirmed Bon image."""
+    doc = get_document_with_relations(db, document_id)
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    try:
+        updated = reprocess_document_ocr(
+            db,
+            doc=doc,
+            actor=caller,
+            ocr_engine=ocr_engine,
+            ip_address=get_client_ip(request),
+        )
+    except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

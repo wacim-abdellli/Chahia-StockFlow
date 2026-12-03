@@ -41,6 +41,7 @@ from app.schemas.documents import (
 from app.services.audit import record_audit_log
 from app.services.storage import (
     compute_sha256,
+    read_attachment_bytes,
     save_document_attachment,
     validate_image_bytes,
 )
@@ -639,6 +640,55 @@ def confirm_document(
             "document_number": doc.document_number,
             "line_count": len(doc.lines),
         },
+        ip_address=ip_address,
+    )
+    db.commit()
+    return get_document_with_relations(db, doc.id)  # type: ignore[return-value]
+
+
+def reprocess_document_ocr(
+    db: Session,
+    *,
+    doc: Document,
+    actor: User,
+    ocr_engine: OcrEngine | None = None,
+    ip_address: str | None = None,
+) -> Document:
+    """Re-run OpenCV preprocessing and OCR on an unconfirmed/failed Bon image."""
+    allowed = {
+        DocumentStatus.DRAFT.value,
+        DocumentStatus.NEEDS_CORRECTION.value,
+        DocumentStatus.FAILED.value,
+    }
+    if doc.status not in allowed:
+        raise ValueError(f"Cannot reprocess OCR when document status is '{doc.status}'")
+
+    orig = next((att for att in doc.attachments if att.kind == "original"), None)
+    if orig is None:
+        raise FileNotFoundError("Original image attachment missing")
+    raw_bytes = read_attachment_bytes(orig.storage_path)
+
+    for line in list(doc.lines):
+        db.delete(line)
+    db.flush()
+
+    validate_document_transition(DocumentStatus(doc.status), DocumentStatus.PROCESSING)
+    doc.status = DocumentStatus.PROCESSING.value
+    _run_preprocessing_and_ocr(
+        db,
+        doc=doc,
+        raw_bytes=raw_bytes,
+        ocr_engine=ocr_engine or get_ocr_engine(),
+    )
+    doc.version += 1
+    record_audit_log(
+        db,
+        actor_user_id=actor.id,
+        actor_type=actor.role.name,
+        action="document.ocr_reprocessed",
+        entity_type="document",
+        entity_id=str(doc.id),
+        details={"document_number": doc.document_number, "status": doc.status},
         ip_address=ip_address,
     )
     db.commit()

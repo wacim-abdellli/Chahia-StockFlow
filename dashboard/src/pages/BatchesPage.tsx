@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { apiClient } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
-import type { Batch, BatchDetail } from "../types/api";
+import type { Batch, BatchDetail, SageBatchReport } from "../types/api";
 
 interface BatchesProps {
   token: string;
@@ -21,6 +21,7 @@ export function BatchesPage({
   onRefresh,
 }: BatchesProps) {
   const [detail, setDetail] = useState<BatchDetail | null>(null);
+  const [report, setReport] = useState<SageBatchReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +29,7 @@ export function BatchesPage({
   const activeId = selectedBatchId ?? batches[0]?.id ?? null;
 
   useEffect(() => {
+    setReport(null);
     if (!activeId) {
       setDetail(null);
       return;
@@ -66,8 +68,12 @@ export function BatchesPage({
     setMessage(null);
     try {
       await apiClient.prepareSageBatch(token, detail.batch.id);
-      const updated = await apiClient.getBatchDetail(token, detail.batch.id);
+      const [updated, prepReport] = await Promise.all([
+        apiClient.getBatchDetail(token, detail.batch.id),
+        apiClient.getSageBatchReport(token, detail.batch.id),
+      ]);
       setDetail(updated);
+      setReport(prepReport);
       setMessage("Préparation des brouillons Sage terminée. Vérifiez avant Enregistrer.");
       onRefresh();
     } catch (e) {
@@ -75,6 +81,44 @@ export function BatchesPage({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleLoadReport = async () => {
+    if (!detail) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setReport(await apiClient.getSageBatchReport(token, detail.batch.id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Erreur rapport lot");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!report) return;
+    const rows = [
+      ["Bon Interne", "Bon Papier", "Statut", "Lignes", "Ref Sage", "Tentatives", "Erreur"].join(";"),
+      ...report.items.map((it) =>
+        [
+          it.document_number,
+          it.paper_bon_number ?? "",
+          it.status,
+          String(it.line_count),
+          it.sage_doc_ref ?? "",
+          String(it.attempt_count),
+          (it.last_error ?? "").replaceAll(";", ","),
+        ].join(";")
+      ),
+    ];
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${report.batch_code}_rapport.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -123,6 +167,14 @@ export function BatchesPage({
                   detail.batch.status === "partial_failure") && (
                   <button className="btn btn-primary" disabled={busy} onClick={handlePrepareSage}>
                     Préparer dans Sage X3
+                  </button>
+                )}
+                <button className="btn" disabled={busy} onClick={handleLoadReport}>
+                  Rapport lot
+                </button>
+                {report && report.batch_id === detail.batch.id && (
+                  <button className="btn" onClick={handleExportCsv}>
+                    Exporter CSV
                   </button>
                 )}
               </div>

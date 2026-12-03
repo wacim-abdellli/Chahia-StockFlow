@@ -182,3 +182,28 @@ export interface CatalogueImportSummary {
   skipped_count: number;
   errors: Array<{ row_number: number; reason: string }>;
 }
+
+export interface SageBatchReportItem {
+  document_id: string;
+  document_number: string;
+  paper_bon_number: string | null;
+  status: string;
+  line_count: number;
+  sage_doc_ref: string | null;
+  attempt_count: number;
+  last_error: string | null;
+}
+
+export interface SageBatchReport {
+  batch_id: string;
+  batch_code: string;
+  batch_status: string;
+  total_documents: number;
+  awaiting_manager: number;
+  prepared_in_sage: number;
+  registered_in_sage: number;
+  failed: number;
+  rejected: number;
+  can_resume: boolean;
+  items: SageBatchReportItem[];
+}
