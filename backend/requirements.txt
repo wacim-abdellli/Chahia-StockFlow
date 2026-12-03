@@ -10,6 +10,11 @@ pyjwt>=2.9.0,<3.0.0
 pwdlib[argon2]>=0.2.1,<1.0.0
 python-multipart>=0.0.12,<1.0.0
 
+# Phase 2 Article Catalogue & Matching
+rapidfuzz>=3.10.0,<4.0.0
+pandas>=2.2.0,<3.0.0
+openpyxl>=3.1.5,<4.0.0
+
 # Testing
 pytest>=8.3.0,<9.0.0
 httpx>=0.27.0,<1.0.0

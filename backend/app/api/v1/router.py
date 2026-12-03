@@ -2,10 +2,11 @@
 
 from fastapi import APIRouter
 
-from app.api.v1 import audit, auth, health, users
+from app.api.v1 import audit, auth, catalogue, health, users
 
 api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(auth.router)
 api_router.include_router(users.router)
+api_router.include_router(catalogue.router)
 api_router.include_router(audit.router)
