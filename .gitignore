@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cookies.json
+storage_state.json
+
+# Storage & Runtime Data
+storage/
+uploads/
+logs/
+*.log
+*.db
+*.sqlite3
+
+# Sage Diagnostic Captures (may contain sensitive documents)
+sage_agent/artifacts/
+screenshots/
+
+# Node / Dashboard
+dashboard/node_modules/
+dashboard/dist/
+
+# Flutter / Mobile
+mobile/.dart_tool/
+mobile/.packages
+mobile/build/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

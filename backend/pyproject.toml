@@ -1,0 +1,13 @@
+[project]
+name = "chahia-stockflow-backend"
+version = "0.1.0"
+description = "Backend API and workflow engine for Chahia StockFlow"
+requires-python = ">=3.12,<3.13"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
